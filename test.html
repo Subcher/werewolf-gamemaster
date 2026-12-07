@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Test App.js</title>
+</head>
+<body>
+    <h1>Testing app.js loading...</h1>
+    <div id="console-output"></div>
+
+    <script>
+        // Capture console errors
+        window.onerror = function(msg, url, line, col, error) {
+            const output = document.getElementById('console-output');
+            output.innerHTML += `<p style="color:red">ERROR: ${msg} at line ${line}:${col}</p>`;
+            return false;
+        };
+
+        console.log('Test page loaded');
+    </script>
+    <script src="app.js"></script>
+    <script>
+        const output = document.getElementById('console-output');
+        output.innerHTML += '<p style="color:green">✓ app.js loaded successfully</p>';
+        output.innerHTML += `<p>Players array exists: ${typeof players !== 'undefined'}</p>`;
+        output.innerHTML += `<p>Available roles count: ${typeof availableRoles !== 'undefined' ? availableRoles.length : 'undefined'}</p>`;
+    </script>
+</body>
+</html>

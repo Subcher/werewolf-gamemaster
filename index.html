@@ -3,22 +3,24 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0e1727" />
   <title>Maître du Jeu — Loup-Garou</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header>
     <button id="burger" class="burger" aria-label="Ouvrir le menu">☰</button>
-    <h1>Maître du Jeu</h1>
-    <p class="subtitle">Loup‑Garou — Game Master</p>
+    <div>
+      <h1>Maître du Jeu</h1>
+      <p class="subtitle">Loup‑Garou</p>
+    </div>
   </header>
 
-  <!-- sidebar / drawer -->
   <aside id="sidebar" class="sidebar hidden">
     <nav>
       <ul>
         <li><a href="#" data-page="playersPage">Joueurs</a></li>
-          <li><a href="#" data-page="rolesPage">Rôles</a></li>
+        <li><a href="#" data-page="rolesPage">Rôles</a></li>
         <li><a href="#" data-page="gamePage">Partie</a></li>
         <li><a href="#" data-page="settingsPage">Paramètres</a></li>
       </ul>
@@ -26,101 +28,77 @@
   </aside>
 
   <main id="mainContent">
-    <!-- Players page -->
     <section id="playersPage" class="page">
-      <div class="controls">
-        <form id="addPlayerForm">
-          <input id="playerName" type="text" placeholder="Ajouter un joueur (prénom)" autocomplete="off" aria-label="Prénom du joueur" />
-          <button type="submit" id="addBtn">Ajouter</button>
-        </form>
-
-        <!-- actions removed to declutter players menu -->
-
-        <ul id="playerList" class="player-list" aria-label="Liste des joueurs"></ul>
-      </div>
+      <h2>Joueurs</h2>
+      <form id="addPlayerForm">
+        <input id="playerName" type="text" placeholder="Prénom du joueur" autocomplete="off" enterkeyhint="done" aria-label="Prénom du joueur" />
+        <button type="submit" class="btn primary">Ajouter</button>
+      </form>
+      <p class="hint">Glissez ⇅ pour suivre l'ordre autour de la table (utile au Montreur d'Ours).</p>
+      <ul id="playerList" class="player-list" aria-label="Liste des joueurs"></ul>
     </section>
 
-    <!-- Game page -->
-    <section id="gamePage" class="page hidden">
-      <div class="circle-wrap">
-        <div class="circle-area">
-          <ul id="playerCircle" class="player-circle" aria-label="Disposition circulaire des joueurs">
-            <!-- Player items will be dynamically added here -->
-          </ul>
-        </div>
-      </div>
-
-      <div id="gameControls" class="game-controls">
-        <div style="text-align:center">
-          <button id="distributeRolesBtn" class="btn">Distribution des rôles</button>
-          <div id="distributeHint" style="margin-top:8px;color:var(--muted);font-size:13px">Cliquez pour distribuer les rôles aux joueurs aléatoirement.</div>
-        </div>
-        <div id="lynchArea" style="margin-top:8px"></div>
-      </div>
-
-      <!-- Statut de la partie : Calendrier (Nuit / Jour) et Action en cours -->
-      <div id="gameStatus" style="margin-top:14px;display:flex;flex-direction:column;align-items:center;gap:8px">
-        <div id="calendarLine" style="font-weight:700;color:var(--text);display:none">Calendrier — —</div>
-        <div id="currentAction" style="color:var(--muted);font-size:15px;display:none">Aucune</div>
-        <button id="nextActionBtn" class="btn" style="display:none">Prochaine action</button>
-      </div>
-    </section>
-
-    <!-- Roles page -->
     <section id="rolesPage" class="page hidden">
-      <div class="roles-panel" style="padding:12px">
-        <div class="roles-header" style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
-          <div>
-            <h2 style="margin:0">Édition des rôles</h2>
-            <div class="roles-subtitle" style="font-size:13px;color:var(--muted)">Sélectionnez les rôles</div>
-          </div>
-          <div style="text-align:right">
-            <div style="font-size:14px;color:var(--muted);margin-bottom:6px">Filtrer par camp</div>
-            <select id="rolesCampFilter" style="padding:6px;border-radius:8px;background:var(--card);color:var(--text);border:1px solid rgba(255,255,255,0.04)">
-              <option value="All">Tous les camps</option>
-              <option value="Village">Village</option>
-              <option value="Loup">Loup-Garou</option>
-              <option value="Solitaire">Solitaire</option>
-            </select>
-            <div style="font-size:14px;color:var(--muted);margin-top:8px">Rôles sélectionnés</div>
-            <div id="rolesTotal" style="font-weight:700">0 / 0</div>
-          </div>
-        </div>
-
-        <div id="rolesListContainer">
-          <ul id="rolesList" class="roles-list" aria-label="Liste des rôles"></ul>
-        </div>
+      <div class="roles-header">
+        <h2>Rôles</h2>
+        <div class="roles-total">Choisis <strong id="rolesTotal">0 / 0</strong></div>
       </div>
+      <select id="rolesCampFilter" class="select" aria-label="Filtrer par camp">
+        <option value="All">Tous les camps</option>
+        <option value="Village">Village</option>
+        <option value="Loup">Loups-Garous</option>
+        <option value="Solitaire">Solitaires</option>
+      </select>
+      <ul id="rolesList" class="roles-list" aria-label="Liste des rôles"></ul>
     </section>
 
-    <!-- Settings page (placeholder) -->
+    <section id="gamePage" class="page hidden">
+      <div class="circle-area">
+        <ul id="playerCircle" class="player-circle" aria-label="Joueurs autour de la table"></ul>
+        <div id="calendarLine" class="calendar"></div>
+      </div>
+      <div class="game-panel">
+        <div id="stepTitle" class="step-title"></div>
+        <div id="currentAction" class="step-text" aria-live="polite"></div>
+        <div id="stepButtons" class="step-buttons"></div>
+        <button id="nextActionBtn" class="btn primary big" type="button"></button>
+      </div>
+      <details class="game-log">
+        <summary>Journal de la partie</summary>
+        <ol id="logList"></ol>
+      </details>
+    </section>
+
     <section id="settingsPage" class="page hidden">
-      <div style="padding:12px">
-        <h2>Paramètres</h2>
-        <p>Options de la partie, sauvegarde, etc.</p>
-        <div style="margin-top:12px;">
-          <h3 style="margin-bottom:8px">Import / Export</h3>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button id="exportJsonBtn" class="btn">Exporter JSON</button>
-            <label for="importJsonInputPage" class="btn" style="cursor:pointer;">Importer JSON</label>
-            <input id="importJsonInputPage" type="file" accept="application/json" style="display:none" />
-          </div>
-          <div style="margin-top:8px">
-            <button id="resetStateBtn" class="btn" style="background:rgba(255,255,255,0.03);">Réinitialiser</button>
-          </div>
-          <div style="margin-top:8px;color:var(--muted);font-size:13px">L'export contient les joueurs, le compteur des rôles et les paramètres.</div>
-        </div>
+      <h2>Paramètres</h2>
+      <label class="field">Villageois
+        <select id="optVillageType" class="select">
+          <option value="simple">Simple Villageois</option>
+          <option value="vv">Villageois-Villageois</option>
+        </select>
+      </label>
+      <label class="field"><span>Voyante bavarde (la carte vue est annoncée au village)</span>
+        <input type="checkbox" id="optVoyanteBavarde" />
+      </label>
+
+      <h3>Import / Export</h3>
+      <div class="row">
+        <button id="exportJsonBtn" class="btn" type="button">⬇ Exporter JSON</button>
+        <label for="importJsonInputPage" class="btn">⬆ Importer JSON</label>
+        <input id="importJsonInputPage" type="file" accept="application/json" hidden />
+      </div>
+      <p class="hint">L'export contient les joueurs, les rôles choisis et les paramètres.</p>
+
+      <h3>Partie</h3>
+      <div class="row">
+        <button id="newGameBtn" class="btn" type="button">Nouvelle partie (garder les joueurs)</button>
+        <button id="resetStateBtn" class="btn danger" type="button">Tout effacer</button>
       </div>
     </section>
-
   </main>
 
-  <div id="roleModal" class="modal hidden">
-    <div class="modal-card">
-      <div id="roleText">Rôle</div>
-      <button id="nextReveal">Suivant</button>
-      <button id="closeModal">Fermer</button>
-    </div>
+  <div id="sheet" class="modal hidden" role="dialog" aria-modal="true">
+    <div id="sheetCard" class="modal-card"></div>
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>

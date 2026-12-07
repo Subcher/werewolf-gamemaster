@@ -1,0 +1,3284 @@
+// Simple, focused game master JS: players management and circular display
+const players = [];
+console.log('[MJ] app.js loaded');
+// options globales (sauvegardées)
+const options = {villageType: 'simple'};
+
+// Persistence removed: keep state in-memory only (no localStorage)
+function saveState() {
+    // persistence intentionally disabled — state is volatile and lives only in memory
+    // calls to saveState remain for compatibility but do nothing now
+}
+
+function loadState() {
+    // persistence intentionally disabled — nothing to load
+}
+
+function uid() {
+    return Math.random().toString(36).slice(2, 9);
+}
+
+function escapeHtml(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// Lightweight trace logger: prefers `loglevel` (if loaded) then falls back to console
+function traceLog(tag, obj) {
+    try {
+        const msg = `[TRACE][${new Date().toISOString()}][${tag}]`;
+        if (typeof window !== 'undefined' && window.log && typeof window.log.info === 'function') {
+            // loglevel exposes log.info/debug/... via `log`
+            try { window.log.debug(msg, obj || {}); } catch (e) { window.log.info(msg, obj || {}); }
+        }
+        if (typeof window !== 'undefined' && window.loglevel && typeof window.loglevel.getLogger === 'function') {
+            try { window.loglevel.getLogger('app').debug(msg, obj || {}); } catch (e) { window.loglevel.getLogger('app').info(msg, obj || {}); }
+        }
+        if (typeof console !== 'undefined' && console.log) {
+            console.log(msg, obj || {});
+        }
+    } catch (e) {
+        // swallow logging errors
+    }
+}
+
+// expose for console debugging
+try { if (typeof window !== 'undefined') window.traceLog = traceLog; } catch (e) {}
+
+// utilitaire: retourner vrai si un rôle est présent parmi les joueurs assignés
+function isRoleInGame(roleId) {
+    return players.some(p => p.role === roleId);
+}
+
+try {
+    if (typeof window !== 'undefined') window.isRoleInGame = isRoleInGame;
+} catch (e) {
+}
+
+// utilitaire: vérifier si au moins un loup-garou (de n'importe quel type) est présent
+function isAnyWerewolfInGame() {
+    const werewolfRoles = [
+        'Loup-Garou',
+        'Loup-Garou Blanc',
+        'Loup-Garou Déloyal',
+        'Loup-Garou Grimeur',
+        'Loup-Garou Hurleur',
+        'Loup-Garou Amnésique',
+        'Infect Père Des Loups'
+    ];
+    return players.some(p => {
+        // Include transformed Enfant Sauvage
+        if (p.previousRole === 'Enfant Sauvage' && p.role === 'Loup-Garou') return true;
+        return werewolfRoles.includes(p.role);
+    });
+}
+
+try {
+    if (typeof window !== 'undefined') window.isAnyWerewolfInGame = isAnyWerewolfInGame;
+} catch (e) {
+}
+
+// Helper: check if player is considered as werewolf for Montreur d'Ours
+// Special rules:
+// - Enfant Sauvage: considered as werewolf (even before transformation)
+// - Chien-Loup on village side: considered as werewolf
+// - Loup-Garou Grimeur: considered as villager
+// - Chien-Loup on wolf side: considered as villager
+function isPlayerWerewolfForBearTamer(player) {
+    if (!player) return false;
+    const rid = player.role;
+
+    // Enfant Sauvage: always considered as werewolf for Bear Tamer
+    if (rid === 'Enfant Sauvage') return true;
+
+    // Chien-Loup: depends on current side (inverted)
+    if (rid === 'Chien-Loup') {
+        const side = player.chienSide || 'loup'; // default to loup
+        // If on village side, considered as werewolf
+        if (side === 'village') return true;
+        // If on loup side, considered as villager
+        if (side === 'loup') return false;
+    }
+
+    // Loup-Garou Grimeur: considered as villager
+    if (rid === 'Loup-Garou Grimeur') return false;
+
+    // All other werewolf roles
+    const werewolfRoles = [
+        'Loup-Garou',
+        'Loup-Garou Blanc',
+        'Loup-Garou Déloyal',
+        'Loup-Garou Hurleur',
+        'Loup-Garou Amnésique',
+        'Infect Père Des Loups'
+    ];
+
+    return werewolfRoles.includes(rid);
+}
+
+try {
+    if (typeof window !== 'undefined') window.isPlayerWerewolfForBearTamer = isPlayerWerewolfForBearTamer;
+} catch (e) {
+}
+
+// Helper: vue des rôles pour les rôles d'information (Voyante, Détective, ...)
+// - L'Enfant Sauvage est considéré côté Loup pour les rôles à information, même s'il n'est pas encore transformé.
+// - Si l'Enfant s'est transformé en Loup-Garou (au décès de son modèle), on garde son rôle effectif
+//   mais on n'expose jamais l'information "précédent rôle" lorsqu'on révèle son rôle à la mort.
+// - Le Loup-Garou Grimeur apparaît comme camp Village pour les rôles à info
+// - Le Chien-Loup côté village est vu comme Loup, côté LG est vu comme Village
+function getInformerViewOfPlayer(player) {
+    if (!player) return {roleId: null, camp: null};
+    const rid = player.role || null;
+
+    // Enfant Sauvage: informers see it as Loup-Garou/camp Loup
+    if (rid === 'Enfant Sauvage') return {roleId: 'Loup-Garou', camp: 'Loup'};
+    if (player.previousRole === 'Enfant Sauvage' && rid === 'Loup-Garou') return {roleId: 'Loup-Garou', camp: 'Loup'};
+
+    // Loup-Garou Grimeur: appears as Village camp
+    if (rid === 'Loup-Garou Grimeur') return {roleId: 'Loup-Garou Grimeur', camp: 'Village'};
+
+    // Chien-Loup: inversion based on current side
+    if (rid === 'Chien-Loup') {
+        const side = player.chienSide || 'loup'; // default to loup
+        if (side === 'village') return {roleId: 'Chien-Loup', camp: 'Loup'}; // appears as Loup
+        if (side === 'loup') return {roleId: 'Chien-Loup', camp: 'Village'}; // appears as Village
+    }
+
+    const roleObj = availableRoles.find(r => r.id === rid);
+    if (roleObj) return {roleId: roleObj.id, camp: roleObj.camp || null};
+    return {roleId: rid, camp: null};
+}
+
+try {
+    if (typeof window !== 'undefined') window.getInformerViewOfPlayer = getInformerViewOfPlayer;
+} catch (e) {
+}
+
+// Helper: small guard used by any action to verify que le rôle est présent dans la partie
+function ensureRolePresent(roleId) {
+    if (!isRoleInGame(roleId)) {
+        console.warn(`[MJ] Action ignorée : rôle "${roleId}" absent dans la partie.`);
+        return false;
+    }
+    return true;
+}
+
+try {
+    if (typeof window !== 'undefined') window.ensureRolePresent = ensureRolePresent;
+} catch (e) {
+}
+
+// helper: remove any inline `display: none` from an element's style attribute
+function removeInlineDisplayNone(el) {
+    if (!el) return;
+    try {
+        // preferred: remove the display property via the style object
+        try {
+            el.style.removeProperty('display');
+        } catch (e) {
+        }
+        try {
+            el.style.removeProperty('visibility');
+        } catch (e) {
+        }
+        // also remove any hidden attribute or hidden class
+        try {
+            el.removeAttribute('hidden');
+        } catch (e) {
+        }
+        try {
+            el.classList && el.classList.remove('hidden');
+        } catch (e) {
+        }
+        // clean up the inline style string if it contains display:none text
+        const raw = el.getAttribute('style') || '';
+        const cleaned = raw.replace(/display\s*:\s*none;?/ig, '').trim();
+        if (cleaned === '') el.removeAttribute('style'); else el.setAttribute('style', cleaned);
+        // ensure element is not forcibly hidden via inline style
+        el.style.display = '';
+        el.style.visibility = '';
+    } catch (e) {/* ignore */
+    }
+}
+
+// Utility: clear selection classes for any action and reset selection arrays
+function clearActionSelections() {
+    try {
+        document.querySelectorAll('.selected-for-cupidon, .selected-for-detective, .selected-for-voyante, .selected-for-renard, .selected-for-loup, .detective-unselectable').forEach(el => {
+            el.classList.remove('selected-for-cupidon', 'selected-for-detective', 'selected-for-voyante', 'selected-for-renard', 'selected-for-loup', 'detective-unselectable');
+            // also remove any data attributes used for selection
+            try { el.removeAttribute && el.removeAttribute('data-selected'); } catch(e) {}
+        });
+    } catch (e) {}
+    try { if (game) game.detectiveSelections = []; } catch (e) {}
+    try { if (game) game.cupidonSelections = []; } catch (e) {}
+    try { if (game) game.voyanteSelection = null; } catch (e) {}
+    // Note: do NOT clear game.renardSelections here — keep selections until Renard action finalizes
+    try { traceLog('clearActionSelections.invoked', {detectiveSelections: game && game.detectiveSelections, cupidonSelections: game && game.cupidonSelections, voyanteSelection: game && game.voyanteSelection, renardSelections: game && game.renardSelections}); } catch (e) {}
+}
+
+// Utility: show a large player card (for Voyante) so the MJ can show the phone to the player
+function showLargePlayerCard(player) {
+    try {
+        if (!player) return;
+        // Voyante should see the actual current role of the player (no informer transformation)
+        try { traceLog('Voyante.overlay.open', {playerId: player.id, role: player.role}); } catch (e) {}
+        const roleObj = availableRoles.find(r => r.id === player.role) || {id: player.role, name: player.role || 'Inconnu', img: 'images/Voyante.webp'};
+
+        // remove any existing overlay
+        const existing = document.getElementById('voyanteOverlay');
+        if (existing) existing.remove();
+
+        const ov = document.createElement('div');
+        ov.id = 'voyanteOverlay';
+        ov.style.position = 'fixed';
+        ov.style.left = '0';
+        ov.style.top = '0';
+        ov.style.right = '0';
+        ov.style.bottom = '0';
+        ov.style.zIndex = 9999;
+        ov.style.display = 'flex';
+        ov.style.alignItems = 'center';
+        ov.style.justifyContent = 'center';
+        ov.style.background = 'rgba(14,23,39,0.99)';
+        ov.style.padding = '20px';
+
+        const card = document.createElement('div');
+        card.style.background = '#fff';
+        card.style.borderRadius = '12px';
+        card.style.padding = '18px';
+        card.style.maxWidth = '420px';
+        card.style.width = '100%';
+        card.style.textAlign = 'center';
+        card.style.boxShadow = '0 8px 30px rgba(0,0,0,0.6)';
+        card.innerHTML = `
+            <div style="font-size:14px;color:#666;margin-bottom:8px">Voyante — carte de ${escapeHtml(player.name)}</div>
+            <img src="${roleObj.img}" alt="${escapeHtml(roleObj.name)}" style="max-width:320px;width:80%;height:auto;border-radius:8px;display:block;margin:0 auto 12px" />
+            <div style="font-size:20px;font-weight:700;color:#222;margin-bottom:6px">${escapeHtml(roleObj.name)}</div>
+            <div style="font-size:13px;color:#444;margin-bottom:12px">${escapeHtml(player.name)}</div>
+            <button class="voyante-close" style="padding:10px 16px;border-radius:8px;border:none;background:#2d8cf0;color:#fff;font-weight:600;cursor:pointer">OK</button>
+        `;
+        ov.appendChild(card);
+        document.body.appendChild(ov);
+
+        // temporarily block clicks to avoid click-through
+        try { game.clickLock = true; setTimeout(() => { if (game) game.clickLock = false; }, 350); } catch (e) {}
+
+        const btn = ov.querySelector('.voyante-close');
+        if (btn) btn.addEventListener('click', () => {
+            try { traceLog('Voyante.overlay.close', {playerId: player.id, role: player.role}); } catch (e) {}
+            try { ov.remove(); } catch (e) {}
+            try {
+                finishNightAction('Voyante');
+            } catch (err) {
+                game.voyanteDone = true;
+                game.awaitingVoyante = false;
+            }
+        });
+    } catch (e) {
+        console.warn('showLargePlayerCard error', e);
+    }
+}
+
+// --- DOM bindings ---
+function bindPlayerForm() {
+    const form = document.getElementById('addPlayerForm');
+    const input = document.getElementById('playerName');
+    const btn = document.getElementById('addBtn');
+    if (!form || !input) {
+        console.log('[MJ] bindPlayerForm: form or input not found', {form: !!form, input: !!input});
+        return;
+    }
+    try {
+        form.removeEventListener && form.removeEventListener('submit', onAddPlayer);
+    } catch (e) {
+    }
+    form.addEventListener('submit', onAddPlayer);
+    if (btn) {
+        try {
+            btn.removeEventListener && btn.removeEventListener('click', onAddPlayer);
+        } catch (e) {
+        }
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            onAddPlayer(ev);
+        });
+    }
+    console.log('[MJ] bindPlayerForm attached');
+}
+
+function onAddPlayer(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    const input = document.getElementById('playerName');
+    if (!input) {
+        console.log('[MJ] onAddPlayer: input missing');
+        return;
+    }
+    const name = (input.value || '').trim();
+    console.log('[MJ] onAddPlayer invoked', {name});
+    if (!name) return;
+    addPlayer(name);
+    input.value = '';
+}
+
+function addPlayer(name) {
+    const p = {id: uid(), name: name};
+    players.push(p);
+    renderPlayerList();
+    renderPlayerCircle();
+    // mettre à jour l'UI des rôles (limite totale, etc.)
+    if (typeof renderRoles === 'function') renderRoles();
+    saveState();
+}
+
+// --- Roles selection (images must exist in /images, now in WebP) ---
+const availableRoles = [
+    {
+        id: 'Ancien',
+        name: 'Ancien',
+        img: 'images/Ancien.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false,
+        description: "S'il meurt d'un Loup-garou, il ne meurt pas et révèle son rôle à l'aube."
+    },
+    {
+        id: 'Ange',
+        name: 'Ange',
+        img: 'images/Ange.webp',
+        camp: 'Solitaire',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false,
+        description: "Il gagne la partie s'il meurt au vote tour 1, sinon il devient Simple Villageois."
+    },
+    {
+        id: 'Assassin',
+        name: 'Assassin',
+        img: 'images/Assassin.webp',
+        camp: 'Solitaire',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Doit gagner seul, désigne une personne à tuer."
+    },
+    {
+        id: 'Avocat',
+        name: 'Avocat',
+        img: 'images/Avocat.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 1,
+        nightAction: false,
+        description: "Si seulement 2 personnes sont votées, il peut choisir qui meurt et se révèle."
+    },
+    {
+        id: 'Chasseur',
+        name: 'Chasseur',
+        img: 'images/Chasseur.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 1,
+        nightAction: false,
+        description: "Lors de sa mort, il peut tuer n'importe qui."
+    },
+    {
+        id: 'Chien-Loup',
+        name: 'Chien-Loup',
+        img: 'images/Chien-Loup.webp',
+        camp: 'Loup',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false,
+        description: "Chien-Loup côté village (chien) est considéré comme côté loup-garou par le Montreur d'Ours. Côté LG, il est considéré comme côté villageois."
+    },
+    {
+        id: 'Citoyen',
+        name: 'Citoyen',
+        img: 'images/Citoyen.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false,
+        description: "Peut annuler un vote, et se révèle au village."
+    },
+    {
+        id: 'Cupidon',
+        name: 'Cupidon',
+        img: 'images/Cupidon.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 2,
+        nightAction: true,
+        nightTiming: 'night1',
+        description: "Nuit 1 : désigne deux personnes qui forment un couple."
+    },
+    {
+        id: 'Détective',
+        name: 'Détective',
+        img: 'images/Détective.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 2,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Chaque nuit : compare le camp de 2 joueurs."
+    },
+    {
+        id: 'Enfant Sauvage',
+        name: 'Enfant Sauvage',
+        img: 'images/Enfant Sauvage.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'night1',
+        description: "Nuit 1 : choisit un modèle. Si cette personne meurt, l'Enfant Sauvage se transforme en Loup-garou. A sa mort, il ne révèle pas s'il était transformé. Il est considéré comme côté Loup-garou par les rôles à information."
+    },
+    {
+        id: 'Idiot Du Village',
+        name: 'Idiot Du Village',
+        img: 'images/Idiot Du Village.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false,
+        description: "S'il se fait voter, il révèle son rôle et ne meurt pas."
+    },
+    {
+        id: 'Infect Père Des Loups',
+        name: 'Infect Père Des Loups',
+        img: 'images/Infect Père Des Loups.webp',
+        camp: 'Loup',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Chaque nuit : peut infecter une fois par partie la personne tuée par les LG. Le MJ tape la personne infectée."
+    },
+    {
+        id: 'Loup-Garou Amnésique',
+        name: 'Loup-Garou Amnésique',
+        img: 'images/Loup-Garou Amnésique.webp',
+        camp: 'Loup',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false
+    },
+    {
+        id: 'Loup-Garou Blanc',
+        name: 'Loup-Garou Blanc',
+        img: 'images/Loup-Garou Blanc.webp',
+        camp: 'Loup',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'every2Nights',
+        description: "Tous les 2 tours : doit gagner tout seul, mais vote avec les loups-garou. Il peut voter à nouveau seul tous les 2 tours. Considéré comme un Loup-garou vis à vis des rôles à information."
+    },
+    {
+        id: 'Loup-Garou Déloyal',
+        name: 'Loup-Garou Déloyal',
+        img: 'images/Loup-Garou Déloyal.webp',
+        camp: 'Loup',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Chaque nuit : désigne une personne qui ne pourra pas parler durant toute la journée suivante. Une personne ne peut être bâillonnée qu'une seule fois par partie. Il est obligé de bâillonner quelqu'un tant qu'il reste des personnes possible."
+    },
+    {
+        id: 'Loup-Garou Grimeur',
+        name: 'Loup-Garou Grimeur',
+        img: 'images/Loup-Garou Grimeur.webp',
+        camp: 'Loup',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false,
+        description: "Fait partie des LG, apparaît comme camp village pour les rôles à info."
+    },
+    // Loup-Garou multiple: par défaut 3, max 3
+    {
+        id: 'Loup-Garou',
+        name: 'Loup-Garou',
+        img: 'images/Loup-Garou.webp',
+        camp: 'Loup',
+        count: 0,
+        multiple: true,
+        unit: 1,
+        max: 3,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Chaque nuit : les loups se réveillent et choisissent une victime."
+    },
+    {
+        id: 'Loup-Garou Hurleur',
+        name: 'Loup-Garou Hurleur',
+        img: 'images/Loup-Garou Hurleur.webp',
+        camp: 'Loup',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false,
+        description: "Si Montreur d'Ours : peut hurler une seule fois durant toute la partie, il y aura automatiquement un grognement du Montreur d'ours."
+    },
+    //Le Maire est un rôle unique qui peut être attribué à un joueur du village durant la partie et ne peut donc être sélectionné ici
+    {
+        id: "Montreur d'Ours",
+        name: "Montreur d'Ours",
+        img: "images/Montreur dOurs.webp",
+        camp: 'Village',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false,
+        description: "À l'aube : le MJ dit si il y a un grognement lorsqu'au moins un Loup-garou se trouve à sa gauche ou droite (ne compte pas les morts). Si le Loup-garou hurleur hurle, il y a automatiquement un grognement. L'enfant sauvage et le Chien-Loup côté village sont considérés comme côté loup-garou. Le Loup-garou Grimeur et le Chien-Loup côté LG sont considérés comme côté villageois."
+    },
+    {
+        id: 'Petite Fille',
+        name: 'Petite Fille',
+        img: 'images/Petite Fille.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false
+    },
+    {
+        id: 'Pyromane',
+        name: 'Pyromane',
+        img: 'images/Pyromane.webp',
+        camp: 'Solitaire',
+        count: 0,
+        selectionCount: 2,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Chaque nuit : il peut huiler deux personnes de son choix, dont le MJ tape la tête. Au réveil, ces personnes peuvent révéler ou non qu'elles ont été huilées. Il peut également utiliser son allumette et tuer toutes les personnes huilées."
+    },
+    {
+        id: 'Renard',
+        name: 'Renard',
+        img: 'images/Renard.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 3,
+        nightAction: true,
+        nightTiming: 'everyNight'
+    },
+    {
+        id: 'Rival',
+        name: 'Rival',
+        img: 'images/Rival.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false
+    },
+    {
+        id: 'Salvateur',
+        name: 'Salvateur',
+        img: 'images/Salvateur.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Chaque nuit : choisit un joueur à protéger (peut se protéger lui-même, pas la même personne deux nuits de suite)."
+    },
+    {
+        id: 'Servant Dévoué',
+        name: 'Servant Dévoué',
+        img: 'images/Servant Dévoué.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Si Assassin : MJ désigne la personne tuée par l'Assassin et peut décider de mourir à sa place."
+    },
+    // Soeur: si choisie, compte pour 2 joueurs (max 2)
+    {
+        id: 'Soeur',
+        name: 'Soeur',
+        img: 'images/Soeur.webp',
+        camp: 'Village',
+        count: 0,
+        multiple: true,
+        unit: 2,
+        max: 2,
+        selectionCount: 0,
+        nightAction: false
+    },
+    {
+        id: 'Sorcière',
+        name: 'Sorcière',
+        img: 'images/Sorcière.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 2,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Chaque nuit : MJ désigne la personne tuée par les loups, peut choisir une fois par partie, une potion de vie, une potion de mort, ou ne rien faire."
+    },
+    {
+        id: 'Vilain Petit Loup',
+        name: 'Vilain Petit Loup',
+        img: 'images/Vilain Petit Loup.webp',
+        camp: 'Loup',
+        count: 0,
+        selectionCount: 0,
+        nightAction: false
+    },
+    // Villageois with +/- default 2 and max 2
+    {
+        id: 'Villageois',
+        name: 'Villageois',
+        img: 'images/Villageois.webp',
+        camp: 'Village',
+        count: 0,
+        multiple: true,
+        unit: 1,
+        max: 2,
+        selectionCount: 0,
+        nightAction: true,
+        nightTiming: 'night1',
+        description: "Nuit 1 : en fonction du MJ, soit Villageois-Villageois et il peut révéler son rôle dès le début de la partie, soit Simple Villageois et ne fait rien à part voter."
+    },
+    {
+        id: 'Voleur',
+        name: 'Voleur',
+        img: 'images/Voleur.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'night2',
+        description: "Nuit 2 : le voleur désigne une personne avec qui il souhaite échanger sa carte. Il devient le rôle volé. La carte voleur devient simple Villageois."
+    },
+    {
+        id: 'Voyante',
+        name: 'Voyante',
+        img: 'images/Voyante.webp',
+        camp: 'Village',
+        count: 0,
+        selectionCount: 1,
+        nightAction: true,
+        nightTiming: 'everyNight',
+        description: "Chaque nuit : choisit un joueur pour voir son rôle."
+    }
+];
+
+function totalRolesSelected() {
+    return availableRoles.reduce((s, r) => s + (r.count || 0), 0);
+}
+
+function updateRolesTotal() {
+    const elTotal = document.getElementById('rolesTotal');
+    if (!elTotal) return;
+    const total = totalRolesSelected();
+    const max = Math.max(0, players.length);
+    elTotal.textContent = `${total} / ${max}`;
+}
+
+function renderRoles() {
+    const ul = document.getElementById('rolesList');
+    if (!ul) return;
+    ul.innerHTML = '';
+    const playersCount = Math.max(0, players.length);
+
+    // Ensure counts respect per-role max
+    availableRoles.forEach(r => {
+        if (r.max && r.count > r.max) r.count = r.max;
+    });
+
+    // Enforce Soeurs consistency (0 or unit)
+    ensureSoeursConsistency();
+
+    // Enforce cap: if too many roles selected (e.g., players were removed), deselect newest selections first
+    let total = totalRolesSelected();
+    if (total > playersCount) {
+        // Reduce overflow by reducing counts from most-recently selected roles first
+        let overflow = total - playersCount;
+        const selected = availableRoles.filter(r => r.count > 0).sort((a, b) => (b.selectedAt || 0) - (a.selectedAt || 0));
+        for (let i = 0; i < selected.length && overflow > 0; i++) {
+            const r = selected[i];
+            // Si le rôle a une unité supérieure à 1, on réduit par paquets d'unité
+            if (r.unit && r.unit > 1) {
+                const unitsToRemove = Math.min(Math.ceil(overflow / r.unit), Math.ceil(r.count / r.unit));
+                const amount = unitsToRemove * r.unit;
+                r.count = Math.max(0, r.count - amount);
+                overflow = Math.max(0, overflow - amount);
+            } else {
+                const amount = Math.min(overflow, r.count);
+                r.count = Math.max(0, r.count - amount);
+                overflow -= amount;
+            }
+            if (r.count === 0) delete r.selectedAt;
+        }
+    }
+
+    const filter = document.getElementById('rolesCampFilter') ? document.getElementById('rolesCampFilter').value : 'All';
+
+    const grouped = {};
+    availableRoles.forEach(r => {
+        grouped[r.camp] = grouped[r.camp] || [];
+        grouped[r.camp].push(r);
+    });
+    const order = ['Village', 'Loup', 'Solitaire'];
+    const sections = (filter === 'All') ? order : [filter];
+
+    sections.forEach(sec => {
+        if (!grouped[sec]) return;
+        const hdr = document.createElement('li');
+        hdr.className = 'roles-section';
+        hdr.innerHTML = `<strong>${sec}</strong>`;
+        ul.appendChild(hdr);
+        grouped[sec].forEach(role => {
+            const li = document.createElement('li');
+            li.className = 'role-item';
+            li.dataset.roleId = role.id;
+
+            // determine Rival disabled reason
+            const cupidon = availableRoles.find(r => r.id === 'Cupidon' && (r.count || 0) > 0);
+            const isRivalDisabled = (role.id === 'Rival' && !cupidon);
+            const isDisabled = isRivalDisabled;
+            if (isRivalDisabled) {
+                li.classList.add('disabled');
+                li.setAttribute('aria-disabled', 'true');
+                li.title = 'Le Rival nécessite Cupidon';
+                // ensure Rival is not counted when Cupidon absent
+                if (role.count && role.count > 0) {
+                    role.count = 0;
+                    delete role.selectedAt;
+                }
+            } else {
+                // remove disabled state fully so controls become interactive
+                if (li.classList.contains('disabled')) li.classList.remove('disabled');
+                if (li.title) li.removeAttribute('title');
+                if (li.getAttribute('aria-disabled')) li.removeAttribute('aria-disabled');
+            }
+
+            if (role.multiple) {
+                if (role.unit && role.unit > 1) {
+                    // binary multiple (e.g. Soeurs) - use a switch that sets count = unit when checked
+                    li.innerHTML = `
+            <img src="${role.img}" class="role-avatar" alt="${escapeHtml(role.name)}" width="56" height="56" decoding="async" />
+            <div class="role-meta">
+              <div class="role-name">${escapeHtml(role.name)}</div>
+              ${isRivalDisabled ? '<div class="role-hint">Le Rival nécessite Cupidon</div>' : ''}
+              ${isDisabled ? '<div class="role-hint">Indisponible</div>' : ''}
+            </div>
+            <div class="role-controls">
+              <div class="role-count" style="margin-left:8px">${role.count}</div>
+              <label class="switch">
+                <input type="checkbox" class="role-switch-binary" ${isRivalDisabled ? 'disabled aria-disabled="true"' : ''} aria-checked="${role.count ? 'true' : 'false'}" ${role.count ? 'checked' : ''} />
+                <span class="slider"></span>
+              </label>
+            </div>
+          `;
+
+                    const sw = li.querySelector('.role-switch-binary');
+                    const display = li.querySelector('.role-count');
+                    sw.addEventListener('change', () => {
+                        const totalNow = totalRolesSelected();
+                        const unit = role.unit || 1;
+                        // enforce per-role max if present
+                        if (role.max && unit > role.max) {
+                            sw.checked = false;
+                            showToast('Impossible : limite pour ce rôle atteinte.', 'error');
+                            return
+                        }
+                        if (sw.checked) {
+                            if (totalNow + unit > playersCount) {
+                                sw.checked = false;
+                                showToast('Le total des rôles ne peut pas dépasser le nombre de joueurs (' + playersCount + ').', 'error');
+                                return
+                            }
+                            role.count = unit;
+                            role.selectedAt = Date.now();
+                            li.classList.add('role-selected');
+                        } else {
+                            role.count = 0;
+                            delete role.selectedAt;
+                            li.classList.remove('role-selected');
+                        }
+                        display.textContent = role.count;
+                        updateRolesTotal();
+                        renderRoles();
+                    });
+
+                } else {
+                    // render +/- controls for multi roles with unit == 1 (e.g. Villageois, multiple wolves)
+                    li.innerHTML = `
+            <img src="${role.img}" class="role-avatar" alt="${escapeHtml(role.name)}" width="56" height="56" decoding="async" />
+            <div class="role-meta">
+              <div class="role-name">${escapeHtml(role.name)}</div>
+              ${isRivalDisabled ? '<div class="role-hint">Le Rival nécessite Cupidon</div>' : ''}
+              ${isDisabled ? '<div class="role-hint">Indisponible</div>' : ''}
+            </div>
+            <div class="role-controls">
+              <button class="dec" ${isRivalDisabled ? 'disabled' : ''}>−</button>
+              <div class="role-count">${role.count}</div>
+              <button class="inc" ${isRivalDisabled ? 'disabled' : ''}>+</button>
+            </div>
+          `;
+
+                    const btnInc = li.querySelector('.inc');
+                    const btnDec = li.querySelector('.dec');
+                    const display = li.querySelector('.role-count');
+
+                    btnInc.addEventListener('click', () => {
+                        const totalNow = totalRolesSelected();
+                        const step = role.unit || 1;
+                        // enforce per-role max
+                        if (role.max && ((role.count || 0) + step) > role.max) {
+                            showToast('Le nombre maximum pour ce rôle est de ' + role.max + '.', 'error');
+                            return
+                        }
+                        if (totalNow + step > playersCount) {
+                            showToast('Le total des rôles ne peut pas dépasser le nombre de joueurs (' + playersCount + ').', 'error');
+                            return
+                        }
+                        role.count = (role.count || 0) + step;
+                        role.selectedAt = Date.now();
+                        display.textContent = role.count;
+                        updateRolesTotal();
+                        renderRoles();
+                    });
+                    btnDec.addEventListener('click', () => {
+                        const step = role.unit || 1;
+                        role.count = Math.max(0, (role.count || 0) - step);
+                        if (role.count === 0) delete role.selectedAt;
+                        display.textContent = role.count;
+                        updateRolesTotal();
+                        renderRoles();
+                    });
+                }
+
+            } else {
+                // single toggle (checkbox)
+                li.innerHTML = `
+          <img src="${role.img}" class="role-avatar" alt="${escapeHtml(role.name)}" width="56" height="56" decoding="async" />
+          <div class="role-meta">
+            <div class="role-name">${escapeHtml(role.name)}</div>
+            ${isRivalDisabled ? '<div class="role-hint">Le Rival nécessite Cupidon</div>' : ''}
+            ${isDisabled ? '<div class="role-hint">Indisponible</div>' : ''}
+          </div>
+          <div class="role-controls">
+            <label class="switch">
+              <input type="checkbox" class="role-switch" ${isDisabled ? 'disabled aria-disabled="true"' : ''} aria-checked="${role.count ? 'true' : 'false'}" ${role.count ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+        `;
+                const sw = li.querySelector('.role-switch');
+                sw.addEventListener('change', () => {
+                    const totalNow = totalRolesSelected();
+                    if (sw.checked) {
+                        if (totalNow >= playersCount) {
+                            sw.checked = false;
+                            showToast('Le total des rôles ne peut pas dépasser le nombre de joueurs (' + playersCount + ').', 'error');
+                            return
+                        }
+                        role.count = 1;
+                        role.selectedAt = Date.now();
+                        li.classList.add('role-selected');
+                    } else {
+                        role.count = 0;
+                        delete role.selectedAt;
+                        li.classList.remove('role-selected');
+                    }
+                    updateRolesTotal();
+                    renderRoles();
+                });
+            }
+
+            if (role.count) li.classList.add('role-selected');
+            ul.appendChild(li);
+        });
+    });
+
+    updateRolesTotal();
+    // ensure Rival DOM state matches Cupidon selection immediately
+    try {
+        updateRivalState();
+    } catch (e) {
+    }
+}
+
+// Force-enable/disable Rival DOM based on Cupidon selection (useful for mobile/fast toggles)
+function updateRivalState() {
+    const cup = availableRoles.find(r => r.id === 'Cupidon' && (r.count || 0) > 0);
+    const rivalLi = document.querySelector('.role-item[data-role-id="Rival"]');
+    const roleObj = availableRoles.find(r => r.id === 'Rival');
+    if (!rivalLi) return;
+    if (!cup) {
+        rivalLi.classList.add('disabled');
+        rivalLi.setAttribute('aria-disabled', 'true');
+        rivalLi.title = 'Le Rival nécessite Cupidon';
+        rivalLi.querySelectorAll('input,button').forEach(el => el.disabled = true);
+        if (roleObj && roleObj.count > 0) {
+            roleObj.count = 0;
+            delete roleObj.selectedAt;
+        }
+        const countEl = rivalLi.querySelector('.role-count');
+        if (countEl) countEl.textContent = 0;
+    } else {
+        rivalLi.classList.remove('disabled');
+        if (rivalLi.title) rivalLi.removeAttribute('title');
+        if (rivalLi.getAttribute('aria-disabled')) rivalLi.removeAttribute('aria-disabled');
+        rivalLi.querySelectorAll('input,button').forEach(el => el.disabled = false);
+    }
+}
+
+// bind filter
+const rolesCampFilter = document.getElementById('rolesCampFilter');
+if (rolesCampFilter) rolesCampFilter.addEventListener('change', renderRoles);
+
+// call on load
+document.addEventListener('DOMContentLoaded', () => {
+    // Only render roles now if players already exist (prevents showing 0 players before loadState runs)
+    if (players.length > 0 && typeof renderRoles === 'function') renderRoles();
+    if (typeof updateRolesTotal === 'function') updateRolesTotal();
+});
+
+// --- Import / Export handlers for the settings page ---
+function buildExportPayload() {
+    const rolesState = availableRoles.map(r => ({id: r.id, count: r.count || 0, selectedAt: r.selectedAt || null}));
+    // include players' assigned role (if any) in export
+    return {players: players.map(p => ({id: p.id, name: p.name, role: p.role || null})), roles: rolesState, options};
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    const exportBtn = document.getElementById('exportJsonBtn');
+    const importInput = document.getElementById('importJsonInputPage');
+
+    if (exportBtn) {
+        exportBtn.addEventListener('click', () => {
+            try {
+                const payload = buildExportPayload();
+                const blob = new Blob([JSON.stringify(payload, null, 2)], {type: 'application/json'});
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'werewolf_export.json';
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+                showToast('Export JSON téléchargé', 'success');
+            } catch (e) {
+                showToast('Erreur lors de l\'export', 'error');
+                console.error(e);
+            }
+        });
+    }
+
+    if (importInput) {
+        importInput.addEventListener('change', (ev) => {
+            const f = ev.target.files && ev.target.files[0];
+            if (!f) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                try {
+                    const parsed = JSON.parse(String(reader.result));
+                    // basic validation
+                    if (!parsed || typeof parsed !== 'object') {
+                        showToast('Import JSON : format invalide', 'error');
+                        return;
+                    }
+                    if (!Array.isArray(parsed.players) || !Array.isArray(parsed.roles) || typeof parsed.options !== 'object') {
+                        showToast('Import JSON : structure manquante', 'error');
+                        return;
+                    }
+                    // apply players (include role if present)
+                    players.length = 0;
+                    parsed.players.forEach(p => {
+                        if (p && p.id && p.name) players.push({
+                            id: String(p.id),
+                            name: String(p.name),
+                            role: p.role || null
+                        });
+                    });
+                    // apply roles
+                    parsed.roles.forEach(rs => {
+                        const r = availableRoles.find(x => x.id === rs.id);
+                        if (r) r.count = typeof rs.count === 'number' ? rs.count : 0;
+                    });
+                    // Ensure Soeurs consistency after import
+                    ensureSoeursConsistency();
+                    // apply options
+                    Object.assign(options, parsed.options || {});
+                    // re-render
+                    renderPlayerList();
+                    renderPlayerCircle();
+                    renderRoles();
+                    updateRolesTotal();
+                    saveState();
+                    // hide distribute button if roles already assigned
+                    try {
+                        const btn = document.getElementById('distributeRolesBtn');
+                        if (btn) {
+                            const hasAssigned = players.some(p => p.role);
+                            btn.style.display = hasAssigned ? 'none' : '';
+                        }
+                    } catch (e) {
+                    }
+                    try {
+                        const hintEl = document.getElementById('distributeHint');
+                        if (hintEl) {
+                            const hasAssigned = players.some(p => p.role);
+                            hintEl.style.display = hasAssigned ? 'none' : '';
+                        }
+                    } catch (e) {
+                    }
+                    showToast('Import réussi', 'success');
+                } catch (err) {
+                    showToast('Import JSON invalide', 'error');
+                    console.error(err);
+                }
+                importInput.value = '';
+            };
+            reader.readAsText(f);
+        });
+    }
+});
+
+// --- Player list (menu) ---
+function renderPlayerList() {
+    const ul = document.getElementById('playerList');
+    if (!ul) return;
+    ul.innerHTML = '';
+    players.forEach(p => {
+        const li = document.createElement('li');
+        li.className = 'player-list-item';
+        li.dataset.id = p.id;
+        const roleObj = p.role ? availableRoles.find(r => r.id === p.role) : null;
+        const roleImgHtml = roleObj ? `<img src="${roleObj.img}" class="player-role-small" alt="${escapeHtml(roleObj.name)}" width="40" height="40">` : '';
+        // show a heart if the player is in a couple
+        const heartHtml = p.coupleWith ? `<span class="couple-heart" style="color:#e25555;margin-left:6px">❤</span>` : '';
+        // player-meta stacks role image (if any) above the player's name
+        const meta = `<div class="player-meta">${roleImgHtml}<div class="player-name">${escapeHtml(p.name)}${heartHtml}</div></div>`;
+        const roleBadge = roleObj ? `<span class="role-badge">${escapeHtml(roleObj.name)}</span>` : '';
+        li.innerHTML = `${meta}${roleBadge}<span class="handle">⇅</span>`;
+        ul.appendChild(li);
+
+        // add per-item click handler: clicking the line (except the handle) will remove the player
+        li.addEventListener('click', (ev) => {
+            // if Cupidon selection is active, clicks in the list should not remove players
+            if (game && game.awaitingCupidon) {
+                showToast('Sélection Cupidon active — cliquez 2 joueurs dans le cercle pour former un couple.', 'info');
+                return;
+            }
+            // ignore clicks starting from the handle (drag)
+            if (ev.target && ev.target.closest && ev.target.closest('.handle')) return;
+            const id = li.dataset.id;
+            if (!id) return;
+            const idx = players.findIndex(p => p.id === id);
+            if (idx === -1) return;
+            const pname = players[idx].name || 'joueur';
+            if (!confirm(`Supprimer le joueur "${pname}" ?`)) return;
+
+            // Delegate removal to centralized handler (handles Enfant transformation, Cupidon lovers, UI updates)
+            try {
+                handlePlayerRemoval(id);
+            } catch (e) {
+                console.warn('Erreur lors de la suppression du joueur via handlePlayerRemoval', e);
+            }
+        });
+    });
+    // init sortable
+    if (window.Sortable) {
+        if (ul._sortable) {
+            try {
+                ul._sortable.destroy();
+            } catch (e) {
+            }
+        }
+        ul._sortable = Sortable.create(ul, {
+            animation: 150,
+            handle: '.handle',
+            onEnd: () => {
+                const ids = Array.from(ul.children).map(li => li.dataset.id);
+                const ordered = ids.map(id => players.find(p => p.id === id)).filter(Boolean);
+                players.length = 0;
+                players.push(...ordered);
+                renderPlayerCircle();
+                saveState();
+            }
+        });
+    }
+
+    // suppression gérée par les handlers par-élément (plus fiable)
+}
+
+// utility : shuffle array in-place (Fisher-Yates)
+function shuffle(array) {
+    for (let i = array.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [array[i], array[j]] = [array[j], array[i]];
+    }
+    return array;
+}
+
+// Distribute roles randomly to players (must match counts)
+function distributeRoles() {
+    const n = players.length;
+    if (n === 0) {
+        showToast('Ajoutez des joueurs avant de distribuer.', 'error');
+        return;
+    }
+    const total = totalRolesSelected();
+    if (total !== n) {
+        showToast(`Le total des rôles sélectionnés (${total}) doit être égal au nombre de joueurs (${n}).`, 'error');
+        return;
+    }
+
+    // Normalize Soeurs before building the pool
+    ensureSoeursConsistency();
+
+    // build pool of role ids expanded by count
+    const pool = [];
+    availableRoles.forEach(r => {
+        const c = r.count || 0;
+        for (let i = 0; i < c; i++) pool.push(r.id);
+    });
+
+    if (pool.length !== n) {
+        showToast('Erreur interne : pool de rôles incohérent.', 'error');
+        return;
+    }
+    shuffle(pool);
+
+    // clear any previous couple state and Cupidon flags
+    players.forEach(p => {
+        delete p.coupleWith;
+        delete p.modelId;
+        delete p.transformed;
+    });
+    game.cupidonDone = false;
+    game.awaitingCupidon = false;
+    game.cupidonSelections = [];
+    // clear Enfant Sauvage state
+    game.enfantSauvageDone = false;
+    game.awaitingEnfantSauvage = false;
+    game.enfantSauvageSelection = null;
+    // clear Salvateur state
+    game.salvateurDone = false;
+    game.awaitingSalvateur = false; // last protected kept across nights
+    // clear Détective state
+    game.detectiveDone = false;
+    game.awaitingDetective = false;
+    game.detectiveSelections = [];
+    game.detectivePlayerId = null;
+    // clear Voyante state
+    game.voyanteDone = false;
+    game.awaitingVoyante = false;
+    game.voyanteSelection = null;
+    // clear Renard state
+    game.renardDone = false;
+    game.awaitingRenard = false;
+    game.renardSelections = [];
+    // clear Loup-Garou state
+    game.loupgarouDone = false;
+    game.awaitingLoupgarou = false;
+    game.loupgarouTarget = null;
+    game.loupgarouSelections = [];
+
+    // assign
+    players.forEach((p, idx) => {
+        p.role = pool[idx];
+    });
+
+    // initialize Renard usage flag for players (Renard can use on night 1)
+    try {
+        players.forEach(p => {
+            if (p.role === 'Renard') p.renardCanUse = true; else delete p.renardCanUse;
+        });
+        game.renardSelections = [];
+    } catch (e) {}
+    // initialize Citoyen usage flag (can cancel one village vote and then reveals)
+    try {
+        players.forEach(p => {
+            if (p.role === 'Citoyen') { p.citoyenUsed = false; p.revealed = false; } else { delete p.citoyenUsed; }
+        });
+    } catch (e) {}
+    // reset maire state on new distribution
+    try {
+        game.maireDone = false;
+        game.awaitingMaire = false;
+        game.maireId = null;
+        game.awaitingMaireTransfer = false;
+        game.maireTransferFromId = null;
+        // remove isMaire flag on players
+        players.forEach(p => delete p.isMaire);
+    } catch (e) {}
+    // Diagnostic: log assigned roles after distribution
+    try {
+        traceLog('distributeRoles.assigned', {players: players.map(p => ({id: p.id, name: p.name, role: p.role})), availableRoles: availableRoles.map(r => ({id: r.id, count: r.count || 0}))});
+    } catch (e) {}
+
+    // initialize game state: start at Day 1 (we don't start in night)
+    game.phase = 'day';
+    game.day = 1;
+    game.night = 0;
+    game.running = true;
+    game.readyToWake = false;
+    game.sleeping = false;
+    game.pendingNightActions = [];
+
+    renderPlayerList();
+    renderPlayerCircle();
+    // hide distribute button now that roles are assigned
+    const btn = document.getElementById('distributeRolesBtn');
+    if (btn) btn.style.display = 'none';
+    // hide the hint text as well
+    const hint = document.getElementById('distributeHint');
+    if (hint) hint.style.display = 'none';
+    showToast('Rôles distribués', 'success');
+
+    // initialize game UI
+    try {
+        console.log('[MJ] distributeRoles: initializing game UI');
+
+        // ensure Game page is visible (in case distribution called from elsewhere)
+        try {
+            const gp = document.getElementById('gamePage');
+            if (gp) gp.classList.remove('hidden');
+            document.dispatchEvent(new CustomEvent('pageChanged', {detail: 'gamePage'}));
+        } catch (e) {/* ignore */
+        }
+
+        const line = document.getElementById('calendarLine');
+        const cur = document.getElementById('currentAction');
+        const nextBtn = document.getElementById('nextActionBtn');
+
+        // ensure any inline `display:none` is removed before applying new styles
+        removeInlineDisplayNone(line);
+        removeInlineDisplayNone(cur);
+        removeInlineDisplayNone(nextBtn);
+
+        // update calendar display to show "Jour 1"
+        updateCalendarDisplay();
+
+        if (line) {
+            line.style.display = 'block';
+            line.style.padding = '6px 10px';
+            line.style.borderRadius = '8px';
+            line.style.background = 'rgba(255,255,255,0.02)';
+            line.style.fontSize = '16px';
+            line.style.textAlign = 'center';
+            // ensure visible color and stacking
+            line.style.color = '#ffffff';
+            line.style.zIndex = 30;
+        }
+        if (cur) {
+            cur.style.display = 'block';
+            cur.style.padding = '4px 8px';
+            cur.style.background = 'transparent';
+            cur.style.fontSize = '14px';
+            cur.style.color = '#e6e6e6';
+            cur.style.zIndex = 30;
+            // show the first action: day start
+            try {
+                cur.textContent = "Le village est réveillé";
+            } catch (e) {
+            }
+        }
+        if (nextBtn) {
+            nextBtn.style.display = 'inline-block';
+        }
+
+    } catch (e) {
+        console.warn('distributeRoles: UI init failed', e);
+    }
+}
+
+// --- Game helpers: calendar and night action flow ---
+function updateCalendarDisplay() {
+    const cal = document.getElementById('calendarLine');
+    if (!cal) return;
+    if (game.phase === 'day') cal.textContent = `Jour ${game.day || 1}`;
+    else cal.textContent = `Nuit ${game.night || 0}`;
+}
+
+// NOTE: la définition suivante de startNight a été retirée ici (duplication) ;
+// la version unique et définitive se trouve plus bas et délègue à la machine XState.
+
+// function startNight() {
+//     try {
+//         if (window && window.nightService) {
+//             window.nightService.send('START_NIGHT', { players: players, availableRoles: availableRoles });
+//             return;
+//         }
+//     } catch (e) {}
+
+//     // fallback: original behaviour (kept for compatibility)
+//     // increment night counter and prepare night actions
+//     game.night = (game.night || 0) + 1;
+//     game.phase = 'night';
+//     game.readyToWake = false;
+//     game.pendingNightActions = [];
+//     // old logic: build pending actions quickly
+//     if (isRoleInGame('Enfant Sauvage') && game.night === 1 && !game.enfantSauvageDone) game.pendingNightActions.push('EnfantSauvage');
+//     if (isRoleInGame('Soeur') && game.night === 1 && !game.soeursDone) game.pendingNightActions.push('Soeurs');
+//     if (isRoleInGame('Salvateur')) game.pendingNightActions.push('Salvateur');
+//     if (isRoleInGame('Détective')) game.pendingNightActions.push('Detective');
+//     if (isRoleInGame('Voyante')) game.pendingNightActions.push('Voyante');
+//     // set UI to the first action
+//     setCurrentAction(game.pendingNightActions.length ? game.pendingNightActions[0] : null);
+// }
+
+// Central helper: apply a single action into the UI/game flags and render the circle
+function setCurrentAction(actionId) {
+    // clear all awaiting flags first
+    try {
+        game.awaitingCupidon = false;
+        game.awaitingEnfantSauvage = false;
+        game.awaitingSoeurs = false;
+        game.awaitingSalvateur = false;
+        game.awaitingDetective = false;
+        game.awaitingVoyante = false;
+        game.awaitingRenard = false;
+        game.awaitingLoupgarou = false;
+        game.awaitingMaire = false;
+        game.awaitingSorciere = false;
+        game.awaitingLoupBlanc = false;
+    } catch (e) {}
+
+    const cur = document.getElementById('currentAction');
+    if (!actionId) {
+        // show a preview of deaths when there is no action (dawn preview)
+        if (cur) cur.textContent = buildDawnPreviewText();
+        return;
+    }
+
+    if (actionId === 'Cupidon') {
+        game.awaitingCupidon = true;
+        // reset any previous cupidon selections to avoid carry-over bugs
+        try { game.cupidonSelections = []; } catch (e) {}
+        if (cur) cur.textContent = "Cupidon : sélectionnez 2 joueurs pour former un couple (cliquez sur leurs noms dans le cercle)";
+    } else if (actionId === 'EnfantSauvage') {
+        game.awaitingEnfantSauvage = true;
+        if (cur) cur.textContent = "Enfant Sauvage : sélectionnez un modèle (cliquez sur un joueur dans le cercle, l'Enfant ne peut pas se choisir lui-même)";
+    } else if (actionId === 'Soeurs') {
+        game.awaitingSoeurs = true;
+        if (cur) cur.textContent = "Soeurs : reconnaissance (appuyez sur Prochaine action pour appeler les Soeurs)";
+    } else if (actionId === 'Salvateur') {
+        game.awaitingSalvateur = true;
+        if (cur) cur.textContent = 'Salvateur : sélectionnez un joueur à protéger cette nuit (peut se protéger lui-même, pas la même personne deux nuits de suite)';
+    } else if (actionId === 'Detective') {
+        game.awaitingDetective = true;
+        // record detective id
+        const detPlayer = players.find(pl => pl.role === 'Détective');
+        game.detectivePlayerId = detPlayer ? detPlayer.id : null;
+        if (cur) cur.textContent = "Détective : comparez le camp de 2 joueurs (cliquez sur deux joueurs dans le cercle)";
+    } else if (actionId === 'Renard') {
+        game.awaitingRenard = true;
+        try { game.renardSelections = []; } catch (e) {}
+        if (cur) cur.textContent = "Renard : sélectionnez 3 joueurs à flairer (cliquez trois joueurs dans le cercle, ne peut pas se choisir lui-même)";
+        showToast('Sélection Renard active — cliquez 3 joueurs dans le cercle', 'info', 6000);
+        try { traceLog('setCurrentAction.renard', {pending: game.pendingNightActions, renardSelections: game.renardSelections}); } catch (e) {}
+    } else if (actionId === 'Voyante') {
+        game.awaitingVoyante = true;
+        // Defensive: clear any lingering selections from previous actions (Detective/Salvateur/Cupidon)
+        try {
+            game.detectiveSelections = [];
+            game.cupidonSelections = [];
+            game.voyanteSelection = null;
+            // ensure visual classes are removed before rendering
+            clearActionSelections();
+            // temporarily disable voyante clicks to avoid carry-over of the last physical click
+            try { game.voyanteReady = false; setTimeout(() => { if (game) game.voyanteReady = true; }, 200); } catch (e) {}
+        } catch (e) {
+            traceLog('setCurrentAction.voyante.cleanupError', {err: String(e)});
+        }
+        if (cur) cur.textContent = "Voyante : cliquez sur un joueur pour voir son rôle (le rôle sera révélé au MJ)";
+    } else if (actionId === 'LoupGarou') {
+        game.awaitingLoupgarou = true;
+        game.loupgarouTarget = null;
+        if (cur) cur.textContent = "Loups-Garous : choisissez une personne à tuer (cliquez sur un joueur dans le cercle)";
+        try { traceLog('setCurrentAction.loupgarou', {pending: game.pendingNightActions}); } catch(e) {}
+    } else if (actionId === 'Villageois') {
+        if (cur) cur.textContent = "Villageois : en fonction du MJ, soit Villageois-Villageois révèle son rôle, soit Simple Villageois (appuyez sur Prochaine action)";
+    } else if (actionId === 'Voleur') {
+        if (cur) cur.textContent = "Voleur : le voleur désigne une personne avec qui il souhaite échanger sa carte (appuyez sur Prochaine action puis gérez manuellement)";
+    } else if (actionId === 'InfectPere') {
+        if (cur) cur.textContent = "Infect Père des Loups : peut infecter une fois par partie la personne tuée par les LG. Le MJ tape la personne infectée (appuyez sur Prochaine action)";
+    } else if (actionId === 'Sorciere') {
+        game.awaitingSorciere = true;
+        // Show the wolf victim with red halo
+        const wolfVictim = players.find(p => p.pendingDeathByWolves);
+        if (wolfVictim) {
+            if (cur) cur.textContent = `Sorcière : ${wolfVictim.name} a été tué par les loups (halo rouge). Cliquez sur lui pour potion de vie, ou sur un autre pour potion de mort. Prochaine action pour passer.`;
+        } else {
+            if (cur) cur.textContent = "Sorcière : Aucune victime des loups cette nuit. Cliquez sur un joueur pour potion de mort, ou Prochaine action pour passer.";
+        }
+    } else if (actionId === 'LoupBlanc') {
+        game.awaitingLoupBlanc = true;
+        if (cur) cur.textContent = "Loup-Garou Blanc : choisissez un joueur à éliminer (cliquez sur un joueur, ou Prochaine action pour passer)";
+    } else if (actionId === 'LoupDeloval') {
+        if (cur) cur.textContent = "Loup-Garou Déloyal : désigne une personne qui ne pourra pas parler durant toute la journée suivante (appuyez sur Prochaine action puis gérez manuellement)";
+    } else if (actionId === 'Assassin') {
+        if (cur) cur.textContent = "Assassin : désigne une personne à tuer (appuyez sur Prochaine action puis gérez manuellement)";
+    } else if (actionId === 'ServantDevoue') {
+        if (cur) cur.textContent = "Servant Dévoué : MJ désigne la personne tuée par l'Assassin, peut décider de mourir à sa place (appuyez sur Prochaine action)";
+    } else if (actionId === 'Pyromane') {
+        if (cur) cur.textContent = "Pyromane : peut huiler deux personnes ou utiliser son allumette pour tuer toutes les personnes huilées (appuyez sur Prochaine action puis gérez manuellement)";
+    } else {
+        if (cur) cur.textContent = `Action: ${actionId}`;
+    }
+
+    // render the circle to update interactive states
+    try { renderPlayerCircle(); } catch (e) {}
+}
+
+// XState-based night flow machine (uses global XState if available)
+(function initNightMachine() {
+    if (typeof window === 'undefined' || typeof window.XState === 'undefined') {
+        traceLog('nightMachine.disabled', {reason: 'XState_not_found'});
+        return;
+    }
+    const { createMachine, interpret, assign } = window.XState;
+
+    const nightMachine = createMachine({
+        id: 'nightFlow',
+        initial: 'idle',
+        context: {
+            night: 0,
+            pending: [],
+            current: null
+        },
+        states: {
+            idle: {
+                on: {
+                    START_NIGHT: {
+                        target: 'running',
+                        actions: 'buildPending'
+                    }
+                }
+            },
+            running: {
+                on: {
+                    NEXT_ACTION: [{ actions: 'advancePending' }],
+                    FORCE_WAKE: { target: 'idle', actions: 'clearContext' }
+                }
+            }
+        }
+    }, {
+        actions: {
+            buildPending: assign((ctx, ev) => {
+                const night = (typeof ev.night === 'number') ? ev.night : ((ctx.night || 0) + 1);
+                const playersList = ev.players || players;
+                const rolesList = ev.availableRoles || availableRoles;
+                const isRoleInPlayers = (id) => playersList.some(p => p.role === id);
+                // prefer checking that Cupidon is actually assigned to a player in this game
+                // defensive: also consider if Cupidon was selected in availableRoles (in case players snapshot lacks roles)
+                const cupAssigned = isRoleInPlayers('Cupidon') || rolesList.find(r => r.id === 'Cupidon' && (r.count || 0) > 0);
+                // Renard assigned check: true if a Renard role was selected or a player has that role
+                const renardAssigned = isRoleInPlayers('Renard') || rolesList.find(r => r.id === 'Renard' && (r.count || 0) > 0);
+
+                // Diagnostic: log incoming players and roles to help debug missing Cupidon action
+                try {
+                    const renardInPlayers = isRoleInPlayers('Renard');
+                    const renardCanUseSome = playersList.some(p => p.role === 'Renard' && !!p.renardCanUse);
+                    traceLog('nightMachine.buildPending.input', { night, playersCount: playersList.length, players: playersList.map(p => ({id: p.id, name: p.name, role: p.role, renardCanUse: !!p.renardCanUse})), cupAssigned, renardInPlayers, renardCanUseSome, renardAssigned });
+                } catch (e) {}
+
+                const pending = [];
+
+                // Nuit 1 uniquement
+                if (night === 1) {
+                    if (isRoleInPlayers('Villageois')) pending.push('Villageois');
+                    // Maire : élection à la nuit 1 (MJ sélectionne un joueur pour être Maire)
+                    pending.push('Maire');
+                    if (cupAssigned && !game.cupidonDone) pending.push('Cupidon');
+                    if (isRoleInPlayers('Enfant Sauvage') && !game.enfantSauvageDone) pending.push('EnfantSauvage');
+                    if (isRoleInPlayers('Soeur') && !game.soeursDone) pending.push('Soeurs');
+                }
+
+                // Nuit 2 uniquement
+                if (night === 2) {
+                    if (isRoleInPlayers('Voleur')) pending.push('Voleur');
+                }
+
+                // Toutes les nuits
+                if (isRoleInPlayers('Infect Père Des Loups')) pending.push('InfectPere');
+                if (isRoleInPlayers('Loup-Garou')) pending.push('LoupGarou');
+                if (isRoleInPlayers('Sorcière')) pending.push('Sorciere');
+                if (isRoleInPlayers('Loup-Garou Déloyal')) pending.push('LoupDeloval');
+                if (isRoleInPlayers('Salvateur')) pending.push('Salvateur');
+                if (isRoleInPlayers('Détective')) pending.push('Detective');
+                if (isRoleInPlayers('Voyante')) pending.push('Voyante');
+                if (renardAssigned && (night === 1 || playersList.some(p => p.role === 'Renard' && !!p.renardCanUse))) pending.push('Renard');
+                if (isRoleInPlayers('Assassin')) pending.push('Assassin');
+                if (isRoleInPlayers('Servant Dévoué')) pending.push('ServantDevoue');
+                if (isRoleInPlayers('Pyromane')) pending.push('Pyromane');
+
+                // Tous les 2 tours (nuits paires)
+                if (night > 0 && night % 2 === 0) {
+                    if (isRoleInPlayers('Loup-Garou Blanc')) pending.push('LoupBlanc');
+                }
+
+                // ensure uniqueness
+                const uniq = Array.from(new Set(pending));
+
+                // expose to the global game state so existing UI code can read it
+                try { game.pendingNightActions = uniq; } catch (e) {}
+
+                // set the current action in UI
+                try { setCurrentAction(uniq.length ? uniq[0] : null); } catch (e) {}
+
+                traceLog('nightMachine.buildPending', {night, pending: uniq});
+                return { night, pending: uniq, current: uniq.length ? uniq[0] : null };
+            }),
+            advancePending: assign((ctx) => {
+                const remaining = Array.isArray(game.pendingNightActions) ? [...game.pendingNightActions] : (ctx.pending || []);
+                // remove the first
+                if (remaining.length > 0) remaining.shift();
+                // write back
+                try { game.pendingNightActions = remaining; } catch (e) {}
+                const next = remaining.length ? remaining[0] : null;
+                try { setCurrentAction(next); } catch (e) {}
+                traceLog('nightMachine.advancePending', {pendingAfter: remaining, next});
+                return { ...ctx, pending: remaining, current: next };
+            }),
+            clearContext: assign((ctx) => {
+                try { game.pendingNightActions = []; } catch (e) {}
+                try { setCurrentAction(null); } catch (e) {}
+                traceLog('nightMachine.clearContext', {});
+                return { night: ctx.night, pending: [], current: null };
+            })
+        }
+    });
+
+    const service = interpret(nightMachine);
+    service.onTransition((state) => {
+        // expose for debugging
+        try { window.nightServiceState = state; } catch (e) {}
+    });
+    service.start();
+    try { window.nightService = service; } catch (e) {}
+    traceLog('nightMachine.inited', {});
+})();
+
+// Replace startNight to delegate to the XState machine if present
+function startNight() {
+    try {
+        // increment night counter first so both fallback and XState receive the correct night number
+        game.night = (game.night || 0) + 1;
+        game.phase = 'night';
+        game.readyToWake = false;
+        game.pendingNightActions = [];
+
+        if (window && window.nightService) {
+            // pass the current night explicitly to avoid machine using stale ctx
+            window.nightService.send('START_NIGHT', { night: game.night, players: players, availableRoles: availableRoles });
+            traceLog('startNight.sentToMachine', {night: game.night});
+            return;
+        }
+    } catch (e) {}
+
+    // fallback: original behaviour (kept for compatibility)
+    // game.night already incremented above when XState not present
+    game.phase = 'night';
+    game.readyToWake = false;
+    game.pendingNightActions = [];
+
+    // Diagnostic logging for fallback path
+    try { traceLog('startNight.fallback', {night: game.night, players: players.map(p=>({id:p.id,name:p.name,role:p.role})), availableRoles: availableRoles.map(r=>({id:r.id,count:r.count||0}))}); } catch(e) {}
+
+    // old logic: build pending actions quickly
+    // Cupidon should be called on night 1 if present and not done
+    if (isRoleInGame('Cupidon') && game.night === 1 && !game.cupidonDone) game.pendingNightActions.push('Cupidon');
+    if (isRoleInGame('Enfant Sauvage') && game.night === 1 && !game.enfantSauvageDone) game.pendingNightActions.push('EnfantSauvage');
+    if (isRoleInGame('Soeur') && game.night === 1 && !game.soeursDone) game.pendingNightActions.push('Soeurs');
+    if (isAnyWerewolfInGame()) game.pendingNightActions.push('LoupGarou');
+    // Loup-Garou Blanc: every even night (2, 4, 6, ...)
+    if (isRoleInGame('Loup-Garou Blanc') && game.night % 2 === 0) game.pendingNightActions.push('LoupBlanc');
+    if (isRoleInGame('Sorcière')) game.pendingNightActions.push('Sorciere');
+    if (isRoleInGame('Salvateur')) game.pendingNightActions.push('Salvateur');
+    // Renard: night 1 always allowed, subsequent only if some Renard has renardCanUse
+    if (isRoleInGame('Renard') && (game.night === 1 || players.some(p => p.role === 'Renard' && !!p.renardCanUse))) game.pendingNightActions.push('Renard');
+    if (isRoleInGame('Détective')) game.pendingNightActions.push('Detective');
+    if (isRoleInGame('Voyante')) game.pendingNightActions.push('Voyante');
+    // set UI to the first action
+    setCurrentAction(game.pendingNightActions.length ? game.pendingNightActions[0] : null);
+
+    try { traceLog('startNight.fallback.pending', {pending: game.pendingNightActions}); } catch (e) {}
+}
+
+// --- Player management (lobby, import/export) ---
+function renderPlayerCircle() {
+    // clean any residual visual selections before re-rendering
+    try { clearActionSelections(); } catch (e) {}
+
+    try { traceLog('renderPlayerCircle.start', {night: game.night, awaitingCupidon: !!game.awaitingCupidon, awaitingEnfantSauvage: !!game.awaitingEnfantSauvage, awaitingSalvateur: !!game.awaitingSalvateur, awaitingDetective: !!game.awaitingDetective, awaitingVoyante: !!game.awaitingVoyante, awaitingRenard: !!game.awaitingRenard, pending: Array.isArray(game.pendingNightActions)? [...game.pendingNightActions] : game.pendingNightActions}); } catch (e) {}
+
+    const container = document.getElementById('playerCircle');
+    if (!container) return;
+    container.innerHTML = '';
+    const n = players.length;
+    if (n === 0) return;
+
+    // compute radius based on parent area
+    const area = container.closest('.circle-area') || container;
+    const rect = area.getBoundingClientRect();
+    const size = Math.min(rect.width || 400, rect.height || 400) || 400;
+    const radius = Math.max(60, Math.floor(size / 2) - 40);
+
+    // create items around the circle (no player in the center)
+    players.forEach((p) => {
+        const li = document.createElement('li');
+        li.className = 'circle-item player';
+        li.dataset.id = p.id;
+        const roleObj = p.role ? availableRoles.find(r => r.id === p.role) : null;
+        const roleImg = roleObj ? `<img src="${roleObj.img}" class="role-avatar-chip" alt="${escapeHtml(roleObj.name)}" width="40" height="40">` : '';
+               // add a small heart marker to the chip if player is coupled
+        const coupleHeartHtml = p.coupleWith ? `<span class="couple-heart" style="position:absolute;top:6px;right:8px;color:#e25555;font-size:18px">❤</span>` : '';
+        // Maire marker: étoile jaune en haut-left si ce joueur est maire
+        const maireMarkerHtml = p.isMaire ? `<span class="maire-star" style="position:absolute;top:6px;left:8px;color:gold;font-size:20px">★</span>` : '';
+        // no visual marker for Enfant's model (spec: ne pas afficher d'étoile)
+        const modelMarkerHtml = '';
+        li.innerHTML = `<div class="chip" style="position:relative">${roleImg}${coupleHeartHtml}${maireMarkerHtml}${modelMarkerHtml}<div class="name">${escapeHtml(p.name)}</div></div>`;
+        li.style.position = 'absolute';
+        li.style.left = '50%';
+        li.style.top = '50%';
+        li.style.transform = 'translate(-50%,-50%)';
+        container.appendChild(li);
+
+        // Reapply Renard selection visual state if this player is in the selections array
+        try {
+            if (game && Array.isArray(game.renardSelections) && game.renardSelections.indexOf(p.id) !== -1) {
+                li.classList.add('selected-for-renard');
+            }
+        } catch (e) {}
+
+        // Add red halo if this player is the wolf victim and Sorciere is active
+        try {
+            if (game && game.awaitingSorciere && p.pendingDeathByWolves) {
+                li.classList.add('wolf-victim');
+            }
+        } catch (e) {}
+
+        // If awaiting Cupidon selection, allow clicking players in the circle to select couple
+        li.addEventListener('click', (ev) => {
+            // log every click attempt on circle with current state
+            try { traceLog('playerCircle.clickAttempt', {playerId: p.id, playerName: p.name, night: game.night, awaitingCupidon: !!game.awaitingCupidon, awaitingEnfantSauvage: !!game.awaitingEnfantSauvage, awaitingSalvateur: !!game.awaitingSalvateur, awaitingDetective: !!game.awaitingDetective, awaitingVoyante: !!game.awaitingVoyante, awaitingRenard: !!game.awaitingRenard, pending: Array.isArray(game.pendingNightActions)? [...game.pendingNightActions] : game.pendingNightActions, clickLock: !!game.clickLock, justFinishedAction: game.justFinishedAction || null}); } catch(e) {}
+
+            // Defensive: consider Renard active if it's the next pending action even if flag didn't initialize
+            const renardActive = !!(game && (game.awaitingRenard || (Array.isArray(game.pendingNightActions) && game.pendingNightActions[0] === 'Renard')));
+            try { if (renardActive) traceLog('playerCircle.renardDetected', {playerId: p.id, playerName: p.name, pending: game.pendingNightActions}); } catch(e) {}
+
+            // global click guard: ignore clicks while temporary clickLock is active
+            if (game && game.clickLock) {
+                ev.stopPropagation(); ev.preventDefault();
+                try { traceLog('playerCircle.clickBlocked', {reason: 'clickLock', playerId: p.id}); } catch (e) {}
+                return;
+            }
+            // Chasseur kill selection (when Chasseur dies)
+            if (game && game.awaitingChasseurKill) {
+                ev.stopPropagation(); ev.preventDefault();
+                // Kill the selected player
+                const chasseurName = game.chasseurName || 'Chasseur';
+                game.awaitingChasseurKill = false;
+                game.chasseurName = null;
+
+                // Remove the killed player
+                const pidx = players.findIndex(x => x.id === p.id);
+                if (pidx !== -1) {
+                    players.splice(pidx, 1);
+                    showToast(`Le Chasseur ${chasseurName} a tué ${p.name}`, 'success');
+                    try { traceLog('Chasseur.killed', {chasseurName, victimId: p.id, victimName: p.name}); } catch (e) {}
+                    // trigger Enfant transformation if needed
+                    try { transformEnfantIfModelDied(p.id); } catch (e) {}
+                    // cleanup couple references
+                    players.forEach(pl => { if (pl.coupleWith === p.id) delete pl.coupleWith; });
+                    renderPlayerList();
+                    renderPlayerCircle();
+
+                    // Check victory conditions after Chasseur kill
+                    if (checkVictoryConditions()) {
+                        return; // Game has ended
+                    }
+                }
+                return;
+            }
+
+            // Sorciere potion selection
+            if (game && game.awaitingSorciere) {
+                ev.stopPropagation(); ev.preventDefault();
+
+                // Find the Sorciere player
+                const sorciere = players.find(pl => pl.role === 'Sorcière');
+                if (!sorciere) {
+                    showToast('Aucune Sorcière présente.', 'error');
+                    finishNightAction('Sorciere');
+                    return;
+                }
+
+                // Check if this is the wolf victim (potion de vie)
+                const wolfVictim = players.find(victim => victim.pendingDeathByWolves);
+                const isWolfVictim = wolfVictim && wolfVictim.id === p.id;
+
+                if (isWolfVictim) {
+                    // Potion de vie: cancel the death
+                    if (sorciere.hasUsedLifePotion) {
+                        showToast('La Sorcière a déjà utilisé sa potion de vie.', 'error');
+                        return;
+                    }
+                    delete p.pendingDeathByWolves;
+                    sorciere.hasUsedLifePotion = true;
+                    showToast(`La Sorcière utilise sa potion de vie sur ${p.name}`, 'success');
+                    try { traceLog('Sorciere.lifePotionUsed', {victimId: p.id, victimName: p.name}); } catch (e) {}
+                } else {
+                    // Potion de mort: mark player for death
+                    if (sorciere.hasUsedDeathPotion) {
+                        showToast('La Sorcière a déjà utilisé sa potion de mort.', 'error');
+                        return;
+                    }
+                    p.pendingDeathBySorciere = true;
+                    sorciere.hasUsedDeathPotion = true;
+                    showToast(`La Sorcière utilise sa potion de mort sur ${p.name}`, 'success');
+                    try { traceLog('Sorciere.deathPotionUsed', {targetId: p.id, targetName: p.name}); } catch (e) {}
+                }
+
+                // Finalize Sorciere action
+                game.awaitingSorciere = false;
+                try { finishNightAction('Sorciere'); } catch (e) { /* best-effort */ }
+                renderPlayerList();
+                renderPlayerCircle();
+                return;
+            }
+
+            // Village vote to eliminate a player
+            if (game && game.awaitingVillageVote) {
+                ev.stopPropagation(); ev.preventDefault();
+
+                // If the clicked player is a Citoyen who hasn't used their one-time cancel, let them cancel the vote
+                try {
+                    if (p.role === 'Citoyen' && !p.citoyenUsed) {
+                        p.citoyenUsed = true;
+                        p.revealed = true;
+                        game.awaitingVillageVote = false;
+                        showToast(`Le Citoyen ${p.name} révèle son rôle et annule le vote du village.`, 'success', 6000);
+                        try { traceLog('VillageVote.citoyenUsed', {citoyenId: p.id, citoyenName: p.name, day: game.day}); } catch (e) {}
+                        // refresh UI so MJ sees the revealed badge
+                        renderPlayerList(); renderPlayerCircle();
+                        // Set current action text back to wake text
+                        const curAfter = document.getElementById('currentAction');
+                        if (curAfter) curAfter.textContent = 'Le village est réveillé';
+                        return;
+                    }
+                } catch (e) { traceLog('VillageVote.citoyenCheckError', {err: String(e)}); }
+
+                game.awaitingVillageVote = false;
+
+                // Use handlePlayerDeath to properly manage death and trigger Chasseur if needed
+                try {
+                    handlePlayerDeath(p.id, 'vote du village');
+                    try { traceLog('VillageVote.eliminated', {playerId: p.id, playerName: p.name, day: game.day}); } catch (e) {}
+                } catch (e) {
+                    console.warn('VillageVote error', e);
+                }
+
+                // Check victory conditions after vote elimination
+                if (checkVictoryConditions()) {
+                    return; // Game has ended
+                }
+
+                // Update current action text
+                const cur = document.getElementById('currentAction');
+                if (cur) cur.textContent = 'Le village est réveillé';
+                // remove citizen action button when vote finalized
+                try { removeCitoyenActionButton(); } catch (e) {}
+                return;
+            }
+
+            // Mayor election - Day 2 vote or Night 1 selection
+            if (game && game.awaitingMayorElection) {
+                ev.stopPropagation(); ev.preventDefault();
+                // set this player as maire
+                players.forEach(pl => { delete pl.isMaire; });
+                p.isMaire = true;
+                game.maireId = p.id;
+                game.awaitingMayorElection = false;
+                try { traceLog('Maire.electedByVote', {playerId: p.id, playerName: p.name, day: game.day}); } catch (e) {}
+                showToast(`Maire élu par le village : ${p.name}`, 'success');
+                renderPlayerList(); renderPlayerCircle();
+                // After mayor election on day 2, trigger village vote
+                game.awaitingVillageVote = true;
+                const cur = document.getElementById('currentAction');
+                if (cur) cur.textContent = 'Vote du village : éliminez un joueur';
+                showToast('Vote du village — cliquez sur un joueur à éliminer, ou Prochaine action pour passer.', 'info', 5000);
+                // render citizen action button if a citizen can cancel
+                try { renderCitoyenActionButton(); } catch (e) {}
+                return;
+            }
+
+            // Maire election (night 1) selection
+            if (game && game.awaitingMaire) {
+                ev.stopPropagation(); ev.preventDefault();
+                // set this player as maire
+                players.forEach(pl => { delete pl.isMaire; });
+                p.isMaire = true;
+                game.maireId = p.id;
+                game.maireDone = true;
+                game.awaitingMaire = false;
+                try { traceLog('Maire.elected', {playerId: p.id, playerName: p.name}); } catch (e) {}
+                showToast(`Maire élu : ${p.name}`, 'success');
+                // finalize the Maire action and continue the night flow
+                try { finishNightAction('Maire'); } catch (e) {
+                    game.maireDone = true;
+                    game.awaitingMaire = false;
+                }
+                renderPlayerList(); renderPlayerCircle();
+                return;
+            }
+
+            // If transfer is awaited because the mayor died, MJ must select a successor
+            if (game && game.awaitingMaireTransfer) {
+                ev.stopPropagation(); ev.preventDefault();
+                players.forEach(pl => { delete pl.isMaire; });
+                p.isMaire = true;
+                game.maireId = p.id;
+                game.awaitingMaireTransfer = false;
+                game.maireDone = true;
+                game.maireTransferFromId = null;
+                try { traceLog('Maire.transfer', {toId: p.id, toName: p.name}); } catch (e) {}
+                showToast(`La mairie a été transférée à ${p.name}`, 'success');
+                renderPlayerList(); renderPlayerCircle();
+                return;
+            }
+
+            // consume a residual click that comes immediately after Salvateur selection
+            if (game && (game.justFinishedAction === 'Salvateur' || game.justFinishedAction === 'Detective')) {
+                const prev = game.justFinishedAction;
+                game.justFinishedAction = null;
+                ev.stopPropagation(); ev.preventDefault();
+                try { traceLog('playerCircle.clickConsumed', {reason: `justFinishedAction==${prev}`, playerId: p.id}); } catch (e) {}
+                showToast('Clic ignoré (résidu de la sélection précédente). Re-sélectionnez.', 'info');
+                return;
+            }
+            // Cupidon flow
+            if (game && game.awaitingCupidon) {
+                ev.stopPropagation();
+                ev.preventDefault();
+                // prevent selecting the Cupidon themself
+                const cup = players.find(pl => pl.role === 'Cupidon');
+                if (cup && cup.id === p.id) {
+                    showToast('Cupidon ne peut pas être choisi.', 'error');
+                    return;
+                }
+
+                game.cupidonSelections = game.cupidonSelections || [];
+                // toggle selection
+                const idx = game.cupidonSelections.indexOf(p.id);
+                if (idx !== -1) {
+                    // already selected -> unselect
+                    game.cupidonSelections.splice(idx, 1);
+                    li.classList.remove('selected-for-cupidon');
+                    return;
+                }
+                if (game.cupidonSelections.length >= 2) {
+                    showToast('Vous avez déjà sélectionné 2 joueurs.', 'info');
+                    return;
+                }
+                game.cupidonSelections.push(p.id);
+                li.classList.add('selected-for-cupidon');
+
+                // if two selected, finalize couple
+                if (game.cupidonSelections.length === 2) {
+                    const [idA, idB] = game.cupidonSelections;
+                    const pa = players.find(x => x.id === idA);
+                    const pb = players.find(x => x.id === idB);
+                    if (!pa || !pb) {
+                        showToast('Sélection invalide', 'error');
+                        game.cupidonSelections = [];
+                        renderPlayerCircle();
+                        return;
+                    }
+                    // record couple in the players data
+                    pa.coupleWith = pb.id;
+                    pb.coupleWith = pa.id;
+                    // finalize via finishNightAction to continue night sequence
+                    try {
+                        finishNightAction('Cupidon');
+                    } catch (e) {
+                        // fallback if finishNightAction not defined
+                        game.awaitingCupidon = false;
+                        game.cupidonDone = true;
+                        game.cupidonSelections = [];
+                    }
+                    // clear temporary selections
+                    game.cupidonSelections = [];
+                    showToast(`Couple formé : ${pa.name} ❤ ${pb.name}`, 'success');
+                    // re-render lists and circle to show hearts and remove selection styles
+                    renderPlayerList();
+                    renderPlayerCircle();
+                }
+                return;
+            }
+
+            // Enfant Sauvage flow
+            if (game && game.awaitingEnfantSauvage) {
+                ev.stopPropagation();
+                ev.preventDefault();
+                const enfant = players.find(pl => pl.role === 'Enfant Sauvage');
+                if (!enfant) {
+                    showToast('Aucun Enfant Sauvage présent.', 'error');
+                    finishNightAction('EnfantSauvage');
+                    return;
+                }
+                // cannot select the Enfant themselves as model
+                if (enfant.id === p.id) {
+                    showToast('L\'Enfant Sauvage ne peut pas se choisir lui-même.', 'error');
+                    return;
+                }
+
+                // record the selected model on the Enfant player object
+                enfant.modelId = p.id;
+                // Do NOT mark the model visually (specifically requested)
+
+                // Defensive: clear awaiting flag and remove pending action (robustify flow)
+                try {
+                    game.awaitingEnfantSauvage = false;
+                    game.enfantSauvageDone = true;
+                    if (Array.isArray(game.pendingNightActions)) {
+                        game.pendingNightActions = game.pendingNightActions.filter(a => a !== 'EnfantSauvage');
+                    }
+                } catch (e) {/* ignore */
+                }
+
+                // finalize the Enfant action
+                try {
+                    finishNightAction('EnfantSauvage');
+                } catch (e) {
+                    game.enfantSauvageDone = true;
+                    game.awaitingEnfantSauvage = false;
+                }
+                game.enfantSauvageSelection = {enfantId: enfant.id, modelId: p.id};
+                showToast(`Enfant Sauvage : ${enfant.name} a choisi comme modèle ${p.name}`, 'success');
+                renderPlayerList();
+                renderPlayerCircle();
+            }
+
+            // Salvateur flow
+            if (game && game.awaitingSalvateur) {
+                // consume and neutralize the click immediately to avoid it falling through to the next action
+                try { ev.stopImmediatePropagation && ev.stopImmediatePropagation(); } catch (e) {}
+                ev.stopPropagation();
+                ev.preventDefault();
+                try { traceLog('Salvateur.selection.start', {playerId: p.id, playerName: p.name, clickLock: !!game.clickLock}); } catch (e) {}
+
+                // Find the Salvateur player (must exist)
+                const salv = players.find(pl => pl.role === 'Salvateur');
+                if (!salv) {
+                    showToast('Aucun Salvateur présent.', 'error');
+                    finishNightAction('Salvateur');
+                    return;
+                }
+                // The Salvateur cannot choose the same person as last night
+                const last = game.salvateurLastProtected || null;
+                if (last && last === p.id) {
+                    showToast('Le Salvateur ne peut pas protéger la même personne deux nuits de suite.', 'error');
+                    return;
+                }
+                // Record protection
+                p.protectedBySalvateur = true;
+                p.protectedUntilNight = game.night;
+                game.salvateurLastProtected = p.id;
+                // set a short click lock to prevent the same physical click falling through to next action
+                try { game.clickLock = true; setTimeout(() => { if (game) game.clickLock = false; }, 350); } catch (e) {}
+
+                // mark that Salvateur just finished BEFORE calling finishNightAction so any subsequent immediate click can be detected
+                try { game.justFinishedAction = 'Salvateur'; } catch (e) {}
+                try { traceLog('Salvateur.justFinishedSet', {justFinishedAction: game.justFinishedAction}); } catch (e) {}
+
+                // finalize asynchronously so the current click event completes and cannot fall through to next action
+                try {
+                    setTimeout(() => {
+                        try {
+                            finishNightAction('Salvateur');
+                        } catch (e) {
+                            try { game.salvateurDone = true; game.awaitingSalvateur = false; } catch (err) {}
+                        }
+                    }, 8);
+                } catch (e) {}
+                 // clear the justFinishedAction shortly after to allow future clicks
+                 try { setTimeout(() => { if (game && game.justFinishedAction === 'Salvateur') game.justFinishedAction = null; }, 450); } catch (e) {}
+
+                // Defensive cleanup: ensure no lingering selections/classes remain which could block the next action
+                try {
+                    game.awaitingSalvateur = false;
+                    game.detectiveSelections = [];
+                    game.cupidonSelections = [];
+                    game.voyanteSelection = null;
+                    // clear any visual selection classes left on DOM
+                    clearActionSelections();
+                    try { traceLog('Salvateur.selection.finishedCleanup', {playerId: p.id}); } catch (e) {}
+                } catch (e) {}
+
+                showToast(`Salvateur : ${p.name} est protégé cette nuit.`, 'success');
+                renderPlayerList();
+                renderPlayerCircle();
+            }
+
+            // Renard flow
+            if (game && game.awaitingRenard) {
+                // ignore clicks until renardReady is true to avoid carry-over clicks
+                if (game.renardReady === false) {
+                    try { traceLog('Renard.clickIgnored', {playerId: p.id, playerName: p.name, renardReady: game.renardReady}); } catch (e) {}
+                    showToast('Clic ignoré (attendez un instant puis re-sélectionnez).', 'info');
+                    return;
+                }
+
+                ev.stopPropagation();
+                ev.preventDefault();
+                try { traceLog('Renard.selection.attempt', {clickedPlayerId: p.id, clickedPlayerName: p.name, night: game.night, pending: Array.isArray(game.pendingNightActions)? [...game.pendingNightActions] : game.pendingNightActions}); } catch (e) {}
+
+                // determine how many targets Renard must choose (fallback to 3)
+                const renardRoleDef = availableRoles.find(r => r.id === 'Renard') || {};
+                const renardNeeded = renardRoleDef.selectionCount || 3;
+
+                // ensure there is at least one Renard in the game
+                const renards = players.filter(pl => pl.role === 'Renard');
+                if (renards.length === 0) {
+                    showToast('Aucun Renard présent.', 'error');
+                    finishNightAction('Renard');
+                    return;
+                }
+
+                // Do not allow sniffing a Renard (target must not be a Renard)
+                if (players.find(pl => pl.id === p.id && pl.role === 'Renard')) {
+                    showToast('Le Renard ne peut pas flairer un Renard.', 'error');
+                    try { traceLog('Renard.selection.blockedTargetIsRenard', {playerId: p.id}); } catch (e) {}
+                    return;
+                }
+
+                game.renardSelections = game.renardSelections || [];
+                // toggle selection like Détective (but up to renardNeeded)
+                const idx = game.renardSelections.indexOf(p.id);
+                if (idx !== -1) {
+                    // unselect
+                    game.renardSelections.splice(idx, 1);
+                    li.classList.remove('selected-for-renard');
+                    try { traceLog('Renard.selection.removed', {playerId: p.id, selections: [...game.renardSelections]}); } catch (e) {}
+                    return;
+                }
+
+                if (game.renardSelections.length >= renardNeeded) {
+                    showToast(`Vous avez déjà sélectionné ${renardNeeded} joueurs.`, 'info');
+                    try { traceLog('Renard.selection.tooMany', {selections: [...game.renardSelections], renardNeeded}); } catch (e) {}
+                    return;
+                }
+
+                // Prevent selecting same player twice (defensive)
+                if (game.renardSelections.includes(p.id)) {
+                    showToast('Ce joueur est déjà sélectionné.', 'info');
+                    return;
+                }
+
+                // Add selection
+                game.renardSelections.push(p.id);
+                li.classList.add('selected-for-renard');
+                try { traceLog('Renard.selection.added', {playerId: p.id, selections: [...game.renardSelections]}); } catch (e) {}
+
+                // If we reached required number, evaluate
+                if (game.renardSelections.length === renardNeeded) {
+                    const targets = game.renardSelections.map(id => players.find(x => x.id === id)).filter(Boolean);
+                    // defensive: ensure we have renardNeeded distinct targets
+                    if (targets.length !== renardNeeded) {
+                        showToast('Sélection invalide (cibles manquantes).', 'error');
+                        try { traceLog('Renard.selection.invalidTargetCount', {got: targets.length, expected: renardNeeded}); } catch (e) {}
+                        game.renardSelections = [];
+                        renderPlayerCircle();
+                        return;
+                    }
+
+                    // determine if any target is seen as 'Loup' by detective rules
+                    let hasWolf;
+                    try {
+                        hasWolf = targets.some(t => getDetectiveViewOfPlayer(t) === 'Loup');
+                    } catch (e) { hasWolf = false; }
+
+                    if (hasWolf) {
+                        showToast('Renard : un Loup-Garou est présent dans la sélection. Le Renard pourra flairer à nouveau.', 'success', 6000);
+                        // restore renardCanUse for all Renards
+                        renards.forEach(r => { r.renardCanUse = true; });
+                        try { traceLog('Renard.result.success', {targets: targets.map(t=>({id:t.id,name:t.name,role:t.role}))}); } catch (e) {}
+                    } else {
+                        showToast('Renard : aucun Loup-Garou dans la sélection. Le Renard perd son flair.', 'info', 6000);
+                        renards.forEach(r => { r.renardCanUse = false; });
+                        try { traceLog('Renard.result.failure', {targets: targets.map(t=>({id:t.id,name:t.name,role:t.role}))}); } catch (e) {}
+                    }
+
+                    // finalize same as Détective: clear selections, render and finish action
+                    try {
+                        // small timeout to let UI update and avoid click-through
+                        setTimeout(() => { try { finishNightAction('Renard'); } catch (err) { game.renardDone = true; game.awaitingRenard = false; } }, 8);
+                    } catch (e) {
+                        game.renardDone = true; game.awaitingRenard = false; game.renardSelections = [];
+                    }
+                }
+
+                renderPlayerList();
+                renderPlayerCircle();
+                return;
+            }
+
+            // Loup-Garou flow
+            if (game && game.awaitingLoupgarou) {
+                ev.stopPropagation(); ev.preventDefault();
+                try { traceLog('Loupgarou.selection.attempt', {playerId: p.id, playerName: p.name}); } catch (e) {}
+                // Wolves cannot target another wolf
+                if (p.role && p.role === 'Loup-Garou') {
+                    showToast('Les Loups ne peuvent pas attaquer un Loup.', 'error');
+                    return;
+                }
+                // mark selection and finalize
+                game.loupgarouTarget = p.id;
+                // visual
+                game.loupgarouSelections = game.loupgarouSelections || [];
+                game.loupgarouSelections.push(p.id);
+                li.classList.add('selected-for-loup');
+                try { traceLog('Loupgarou.selection.chosen', {targetId: p.id, targetName: p.name}); } catch (e) {}
+                // mark target for death on this night
+                p.pendingDeathByWolves = true;
+                // finalize
+                try { finishNightAction('LoupGarou'); } catch (e) { game.loupgarouDone = true; game.awaitingLoupgarou = false; }
+                renderPlayerList(); renderPlayerCircle();
+                return;
+            }
+
+            // Loup-Garou Blanc flow (solo kill every even night)
+            if (game && game.awaitingLoupBlanc) {
+                ev.stopPropagation(); ev.preventDefault();
+                try { traceLog('LoupBlanc.selection.attempt', {playerId: p.id, playerName: p.name}); } catch (e) {}
+
+                // Loup Blanc can kill anyone, including other werewolves
+                // Mark target for death
+                p.pendingDeathByLoupBlanc = true;
+
+                game.awaitingLoupBlanc = false;
+                showToast(`Le Loup-Garou Blanc a choisi de tuer ${p.name}`, 'success');
+                try { traceLog('LoupBlanc.selection.chosen', {targetId: p.id, targetName: p.name}); } catch (e) {}
+
+                // finalize
+                try { finishNightAction('LoupBlanc'); } catch (e) { game.awaitingLoupBlanc = false; }
+                renderPlayerList(); renderPlayerCircle();
+                return;
+            }
+
+            // Détective flow
+            if (game && game.awaitingDetective) {
+                ev.stopPropagation();
+                ev.preventDefault();
+                // determine detective id (use stored id if present)
+                const detId = game.detectivePlayerId || (players.find(pl => pl.role === 'Détective') || {}).id;
+                try { traceLog('Detective.selection.attempt', {clickedPlayerId: p.id, clickedPlayerName: p.name, detectiveId: detId, night: game.night, pending: Array.isArray(game.pendingNightActions)? [...game.pendingNightActions] : game.pendingNightActions}); } catch (e) {}
+                // ensure there is a Detective in the game
+                if (!detId) {
+                    showToast('Aucun Détective présent.', 'error');
+                    try { traceLog('Detective.selection.noDetective', {}); } catch (e) {}
+                    finishNightAction('Detective');
+                    return;
+                }
+                // Prevent selecting the Detective themself
+                if (p.id === detId) {
+                    showToast('Le Détective ne peut pas être testé. Choisissez deux autres joueurs.', 'error');
+                    // visually mark the detective as non-selectable
+                    li.classList.add('detective-unselectable');
+                    try { traceLog('Detective.selection.blockedSelf', {playerId: p.id, playerName: p.name}); } catch (e) {}
+                    return;
+                }
+
+                game.detectiveSelections = game.detectiveSelections || [];
+                // toggle selection (but never allow selecting the Detective)
+                const idx = game.detectiveSelections.indexOf(p.id);
+                if (idx !== -1) {
+                    game.detectiveSelections.splice(idx, 1);
+                    li.classList.remove('selected-for-detective');
+                    try { traceLog('Detective.selection.removed', {playerId: p.id, remaining: [...game.detectiveSelections]}); } catch (e) {}
+                    return;
+                }
+                if (game.detectiveSelections.length >= 2) {
+                    showToast('Vous avez déjà sélectionné 2 joueurs.', 'info');
+                    try { traceLog('Detective.selection.tooMany', {selections: [...game.detectiveSelections]}); } catch (e) {}
+                    return;
+                }
+                // Prevent selecting the same player twice (defensive)
+                if (game.detectiveSelections.includes(p.id)) {
+                    showToast('Ce joueur est déjà sélectionné.', 'info');
+                    return;
+                }
+                // push selection
+                game.detectiveSelections.push(p.id);
+                li.classList.add('selected-for-detective');
+                try { traceLog('Detective.selection.added', {playerId: p.id, selections: [...game.detectiveSelections]}); } catch (e) {}
+
+                // If only one other non-detective player exists, warn
+                const nonDetCount = players.filter(x => x.id !== detId).length;
+                if (nonDetCount < 2) {
+                    showToast('Impossible : pas assez de joueurs non-Détective à comparer.', 'error');
+                    game.detectiveSelections = [];
+                    renderPlayerCircle();
+                    try { traceLog('Detective.selection.notEnoughPlayers', {nonDetCount}); } catch (e) {}
+                    return;
+                }
+
+                if (game.detectiveSelections.length === 2) {
+                    const [idA, idB] = game.detectiveSelections;
+                    if (idA === idB) {
+                        showToast('Sélection invalide : choisissez deux joueurs distincts.', 'error');
+                        game.detectiveSelections = [];
+                        renderPlayerCircle();
+                        try { traceLog('Detective.selection.samePlayer', {}); } catch (e) {}
+                        return;
+                    }
+                    const pa = players.find(x => x.id === idA);
+                    const pb = players.find(x => x.id === idB);
+                    if (!pa || !pb) {
+                        showToast('Sélection invalide', 'error');
+                        game.detectiveSelections = [];
+                        renderPlayerCircle();
+                        try { traceLog('Detective.selection.invalidPlayers', {idA, idB}); } catch (e) {}
+                        return;
+                    }
+                    // Safety: ensure neither selected player is the Detective
+                    if (pa.id === detId || pb.id === detId) {
+                        showToast('Le Détective ne peut pas être testé. Choisissez deux joueurs différents du Détective.', 'error');
+                        game.detectiveSelections = [];
+                        renderPlayerCircle();
+                        try { traceLog('Detective.selection.includedDetective', {detId, pa: pa.id, pb: pb.id}); } catch (e) {}
+                        return;
+                    }
+                    // determine detective view camps
+                    const campA = getDetectiveViewOfPlayer(pa);
+                    const campB = getDetectiveViewOfPlayer(pb);
+                    // Normalize camps to main categories: 'Village', 'Loup', 'Solitaire' (null -> unknown)
+                    const same = (campA && campB && campA === campB);
+                    try { traceLog('Detective.selection.result', {playerA: {id: pa.id, name: pa.name, camp: campA}, playerB: {id: pb.id, name: pb.name, camp: campB}, same}); } catch (e) {}
+                    if (same) {
+                        showToast(`Détective : mêmes camps (${campA}) 👍`, 'success', 5000);
+                    } else {
+                        showToast(`Détective : camps différents (${campA || 'inconnu'} / ${campB || 'inconnu'}) 👎`, 'info', 6000);
+                    }
+                    // finalize
+                    try {
+                        finishNightAction('Detective');
+                    } catch (e) {
+                        game.detectiveDone = true;
+                        game.awaitingDetective = false;
+                    }
+                    game.detectiveSelections = [];
+                    renderPlayerList();
+                    renderPlayerCircle();
+                }
+                // selection handled; exit handler
+            }
+
+            // Voyante flow
+            if (game && game.awaitingVoyante) {
+                // ignore clicks until voyanteReady is true to avoid reusing the previous click
+                if (game.voyanteReady === false) {
+                    try { traceLog('Voyante.clickIgnored', {playerId: p.id, playerName: p.name, voyanteReady: game.voyanteReady}); } catch (e) {}
+                    showToast('Clic ignoré (attendez un instant puis re-sélectionnez).', 'info');
+                    return;
+                }
+                ev.stopPropagation();
+                ev.preventDefault();
+                // determine voyante id (use stored id if present)
+                const voyanteId = players.find(pl => pl.role === 'Voyante')?.id;
+                // ensure there is a Voyante in the game
+                if (!voyanteId) {
+                    showToast('Aucune Voyante présente.', 'error');
+                    finishNightAction('Voyante');
+                }
+
+                game.voyanteSelection = p.id;
+                li.classList.add('selected-for-voyante');
+
+                // show the large player card overlay; Voyante must see the actual role (not informer view)
+                try { traceLog('Voyante.selection', {playerId: p.id, playerName: p.name, role: p.role}); } catch (e) {}
+                showLargePlayerCard(p);
+            }
+
+        });
+
+    });
+
+    const elems = Array.from(container.children);
+    const slice = elems.length ? (360 / elems.length) : 360;
+    const start = -90; // start at top
+    elems.forEach((el, idx) => {
+        const angle = slice * idx + start;
+        const rot = `rotate(${angle}deg)`;
+        const rev = `rotate(${-angle}deg)`;
+        el.style.transform = `translate(-50%,-50%) ${rot} translate(${radius}px) ${rev}`;
+        el.style.transformOrigin = 'center center';
+    });
+}
+
+// --- Game controls (minimal placeholders) ---
+const game = {
+    running: false,
+    night: 0,
+    day: 0,
+    phase: 'day',
+    victoryAchieved: false,
+    // Maire
+    maireDone: false,
+    awaitingMaire: false,
+    maireId: null, // current mayor player's id
+    awaitingMaireTransfer: false,
+    maireTransferFromId: null,
+    awaitingMayorElection: false, // for day 2 vote
+
+    // Village vote
+    awaitingVillageVote: false,
+
+    // Chasseur
+    awaitingChasseurKill: false,
+    chasseurName: null,
+
+    // Cupidon
+    cupidonDone: false,
+    awaitingCupidon: false,
+    cupidonSelections: [],
+
+    // Enfant Sauvage
+    enfantSauvageDone: false,
+    awaitingEnfantSauvage: false,
+    enfantSauvageSelection: null,
+
+    // Salvateur
+    salvateurDone: false,
+    awaitingSalvateur: false,
+    salvateurLastProtected: null,
+
+    // Sorcière
+    awaitingSorciere: false,
+
+    // Loup-Garou Blanc
+    awaitingLoupBlanc: false,
+
+    // Détective
+    detectiveDone: false,
+    awaitingDetective: false,
+    detectiveSelections: [],
+    detectivePlayerId: null,
+
+    // Voyante
+    voyanteDone: false,
+    awaitingVoyante: false,
+    voyanteSelection: null,
+    voyanteReady: true, // flag that becomes true shortly after entering the Voyante action to avoid click carry-over
+
+    // Renard
+    renardDone: false,
+    awaitingRenard: false,
+    renardSelections: [],
+
+    // Loup-Garou
+    loupgarouDone: false,
+    awaitingLoupgarou: false,
+    loupgarouTarget: null,
+    loupgarouSelections: [],
+
+    // Soeurs
+    soeursDone: false,
+    awaitingSoeurs: false,
+
+    // Villageois (Nuit 1)
+    villageoisDone: false,
+
+    // Voleur (Nuit 2)
+    voleurDone: false,
+
+    // Infect Père des Loups
+    infectPereDone: false,
+    infectPereUsed: false, // peut infecter une seule fois par partie
+
+    // Sorcière
+    sorciereDone: false,
+    sorciereLifePotionUsed: false, // potion de vie utilisée
+    sorciereDeathPotionUsed: false, // potion de mort utilisée
+
+    // Loup-Garou Blanc (tous les 2 tours)
+    loupBlancDone: false,
+
+    // Loup-Garou Déloyal
+    loupDeloyalDone: false,
+    loupDeloyalGagged: [], // liste des joueurs bâillonnés (un seul bâillonnement par joueur)
+
+    // Assassin
+    assassinDone: false,
+    assassinTarget: null,
+
+    // Servant Dévoué
+    servantDevoueDone: false,
+
+    // Pyromane
+    pyromaneDone: false,
+    pyromaneOiledPlayers: [], // joueurs huilés
+    pyromaneMatchUsed: false, // allumette utilisée
+
+    // Montreur d'Ours
+    montreurOursGrowl: false, // grognement à l'aube
+
+    // Loup-Garou Hurleur
+    loupHurleurUsed: false, // hurlement utilisé une fois par partie
+
+    // Ancien
+    ancienSurvived: false, // a survécu à une attaque de loup
+
+    // Ange
+    angeTransformed: false, // devient simple villageois après tour 1
+
+    // Idiot du Village
+    idiotRevealed: false, // a révélé son rôle
+
+    // Deaths tracking
+    nightDeaths: [], // morts de la nuit (à appliquer à l'aube)
+
+    // UI helpers
+    pendingNightActions: [],
+    readyToWake: false,
+    clickLock: false,
+    justFinishedAction: null
+};
+
+function startGame() {
+    if (players.length === 0) {
+        showToast('Ajoutez des joueurs avant de démarrer.', 'error');
+        return;
+    }
+    game.running = true;
+    game.night = 1;
+    showToast('Partie démarrée (simulation)');
+}
+
+function resetGame() {
+    game.running = false;
+    game.night = 0;
+    players.length = 0;
+    renderPlayerList();
+    renderPlayerCircle();
+    saveState();
+    // show the distribute button again (fresh start)
+    const btn = document.getElementByElement('distributeRolesBtn');
+    if (btn) btn.style.display = '';
+}
+
+// Advance the in-night action sequence and day/night transitions
+function advanceAction() {
+    const cur = document.getElementById('currentAction');
+    if (!cur) return;
+    try { traceLog('advanceAction.invoked', {phase: game.phase, sleeping: !!game.sleeping, awaitingCupidon: !!game.awaitingCupidon, awaitingSalvateur: !!game.awaitingSalvateur, awaitingDetective: !!game.awaitingDetective, awaitingVoyante: !!game.awaitingVoyante}); } catch (e) {}
+
+    // If we are in day phase
+    if (game.phase === 'day') {
+        // If awaiting mayor election (day 2), show prompt
+        if (game.awaitingMayorElection) {
+            showToast('Vote pour élire le Maire — sélectionnez un joueur en cliquant sur sa carte.', 'info');
+            return;
+        }
+
+        // If awaiting vote to eliminate a player, allow MJ to skip
+        if (game.awaitingVillageVote) {
+            // MJ can press "Prochaine action" to skip the vote (no elimination)
+            game.awaitingVillageVote = false;
+            showToast('Aucun joueur éliminé par le village.', 'info');
+            const cur = document.getElementById('currentAction');
+            if (cur) cur.textContent = 'Le village est réveillé';
+            // remove Citizen action UI if present
+            try { removeCitoyenActionButton(); } catch (e) {}
+            return;
+        }
+
+        // first press: village s'endort message
+        if (!game.sleeping) {
+            game.sleeping = true;
+            cur.textContent = 'Le village s\'endort';
+            return;
+        }
+        // second press: actually enter the night and start night actions
+        if (game.sleeping) {
+            // diagnostic log to trace the moment we call startNight
+            try { traceLog('advanceAction.startNightCall', {nightBefore: game.night, players: players.map(p=>({id:p.id, name:p.name, role:p.role}))}); } catch(e) {}
+            game.sleeping = false;
+            startNight();
+            return;
+        }
+    }
+
+    // If we are in night phase
+    if (game.phase === 'night') {
+        // if awaiting interactive selection (e.g., Cupidon), block advance
+        if (game.awaitingCupidon) {
+            showToast('Sélection Cupidon active — terminez-la avant de continuer.', 'info');
+            return;
+        }
+        if (game.awaitingEnfantSauvage) {
+            showToast('Sélection Enfant Sauvage active — terminez-la avant de continuer.', 'info');
+            return;
+        }
+        if (game.awaitingSalvateur) {
+            showToast('Sélection Salvateur active — terminez-la avant de continuer.', 'info');
+            return;
+        }
+        if (game.awaitingVoyante) {
+            showToast('Sélection Voyante active — terminez-la avant de continuer.', 'info');
+            return;
+        }
+        // If awaiting Sorciere, allow MJ to pass without using potions
+        if (game.awaitingSorciere) {
+            // MJ can skip Sorciere action by pressing "Prochaine action"
+            game.awaitingSorciere = false;
+            try { finishNightAction('Sorciere'); } catch (e) { /* best-effort */ }
+            return;
+        }
+        // If awaiting Loup Blanc, allow MJ to pass (Loup Blanc doesn't kill this turn)
+        if (game.awaitingLoupBlanc) {
+            game.awaitingLoupBlanc = false;
+            showToast('Le Loup-Garou Blanc ne tue personne cette nuit.', 'info');
+            try { finishNightAction('LoupBlanc'); } catch (e) { /* best-effort */ }
+            return;
+        }
+        // If awaiting Soeurs recognition, the MJ pressing Prochaine action must trigger itnow
+        if (game.awaitingSoeurs) {
+            // perform recognition and return; finishNightAction will remove the action from the queue
+            performSoeursRecognition();
+            return;
+        }
+        // If awaiting Detective comparison, block advance until MJ confirms
+        if (game.awaitingDetective) {
+            showToast('Sélection Détective active — terminez-la avant de continuer.', 'info');
+            return;
+        }
+
+        // if there are pending actions, nothing to do here (they finish via finishNightAction)
+        if (Array.isArray(game.pendingNightActions) && game.pendingNightActions.length > 0) {
+            // wait for actions to complete
+            return;
+        }
+
+        if (game.readyToWake) {
+            // perform wake -> go to next day
+            // apply night deaths before progressing to day
+            try { applyNightDeaths(); } catch (e) { traceLog('advanceAction.applyNightDeaths.error', {err: String(e)}); }
+
+            // Check Bear Tamer growl before announcing deaths
+            const bearGrowls = checkBearTamerGrowl();
+            if (bearGrowls) {
+                showToast('🐻 L\'ours grogne ! Un loup-garou est à côté du Montreur d\'Ours.', 'warning', 5000);
+            }
+
+            // Check victory conditions after night deaths
+            if (checkVictoryConditions()) {
+                return; // Game has ended
+            }
+
+            game.phase = 'day';
+             game.day = (game.day || 1) + 1;
+             game.readyToWake = false;
+             updateCalendarDisplay();
+
+             // Check if this is day 2 and no mayor has been elected yet
+             if (game.day === 2 && !game.maireId) {
+                 game.awaitingMayorElection = true;
+                 cur.textContent = 'Jour 2 : Vote pour élire le Maire';
+                 showToast('Vote pour élire le Maire — cliquez sur un joueur pour le désigner.', 'info', 5000);
+             } else {
+                 // After deaths are announced, trigger village vote
+                 game.awaitingVillageVote = true;
+                 cur.textContent = 'Vote du village : éliminez un joueur';
+                 showToast('Vote du village — cliquez sur un joueur à éliminer, ou Prochaine action pour passer.', 'info', 5000);
+             }
+             // render citizen action button if a citizen can cancel
+             try { renderCitoyenActionButton(); } catch (e) {}
+             return;
+         }
+        // fallback: if no pending and not readyToWake, set wake
+        if ((!game.pendingNightActions || game.pendingNightActions.length === 0) && !game.readyToWake) {
+            game.readyToWake = true;
+            setCurrentAction(null);
+        }
+    }
+}
+
+// Utility: check if Bear Tamer should growl at dawn
+function checkBearTamerGrowl() {
+    try {
+        const bearTamer = players.find(p => p.role === "Montreur d'Ours");
+        if (!bearTamer) return false; // No bear tamer in game
+
+        // Find bear tamer's position in the circle
+        const bearTamerIndex = players.findIndex(p => p.id === bearTamer.id);
+        if (bearTamerIndex === -1) return false;
+
+        const totalPlayers = players.length;
+        if (totalPlayers < 2) return false; // Not enough players
+
+        // Get left and right neighbors (circular)
+        const leftIndex = (bearTamerIndex - 1 + totalPlayers) % totalPlayers;
+        const rightIndex = (bearTamerIndex + 1) % totalPlayers;
+
+        const leftNeighbor = players[leftIndex];
+        const rightNeighbor = players[rightIndex];
+
+        // Check if Loup-Garou Hurleur howled this night
+        const hurleurHowled = players.some(p => p.role === 'Loup-Garou Hurleur' && p.hurleurHowledThisNight);
+
+        // Clear the howl flag for next night
+        players.forEach(p => { if (p.hurleurHowledThisNight) delete p.hurleurHowledThisNight; });
+
+        if (hurleurHowled) {
+            traceLog('checkBearTamerGrowl.hurleurHowled', {bearTamerId: bearTamer.id, bearTamerName: bearTamer.name});
+            return true; // Always growl if Hurleur howled
+        }
+
+        // Check if left or right neighbor is a werewolf (for Bear Tamer rules)
+        const leftIsWerewolf = isPlayerWerewolfForBearTamer(leftNeighbor);
+        const rightIsWerewolf = isPlayerWerewolfForBearTamer(rightNeighbor);
+
+        traceLog('checkBearTamerGrowl', {
+            bearTamerIndex,
+            leftNeighbor: leftNeighbor ? {id: leftNeighbor.id, name: leftNeighbor.name, role: leftNeighbor.role, isWerewolf: leftIsWerewolf} : null,
+            rightNeighbor: rightNeighbor ? {id: rightNeighbor.id, name: rightNeighbor.name, role: rightNeighbor.role, isWerewolf: rightIsWerewolf} : null,
+            shouldGrowl: leftIsWerewolf || rightIsWerewolf
+        });
+
+        return leftIsWerewolf || rightIsWerewolf;
+    } catch (e) {
+        console.warn('checkBearTamerGrowl error', e);
+        return false;
+    }
+}
+
+try {
+    if (typeof window !== 'undefined') window.checkBearTamerGrowl = checkBearTamerGrowl;
+} catch (e) {}
+
+// add applyNightDeaths utility to handle deaths at dawn
+function applyNightDeaths() {
+    try {
+        traceLog('applyNightDeaths.invoked', {night: game.night});
+        const deadIds = [];
+        let someoneSaved = false;
+        // For wolves: players marked with pendingDeathByWolves true
+        players.forEach(p => {
+            if (p.pendingDeathByWolves) {
+                // saved by Salvateur if protectedUntilNight === game.night
+                if (p.protectedUntilNight === game.night) {
+                    traceLog('applyNightDeaths.savedBySalvateur', {playerId: p.id, name: p.name});
+                    // clear pending flag
+                    delete p.pendingDeathByWolves;
+                    someoneSaved = true;
+                } else {
+                    deadIds.push(p.id);
+                }
+            }
+            // Check for Sorciere death potion
+            if (p.pendingDeathBySorciere) {
+                deadIds.push(p.id);
+                delete p.pendingDeathBySorciere;
+            }
+            // Check for Loup Blanc kill
+            if (p.pendingDeathByLoupBlanc) {
+                deadIds.push(p.id);
+                delete p.pendingDeathByLoupBlanc;
+            }
+        });
+
+        // If someone was saved but nobody died, show a message
+        if (someoneSaved && deadIds.length === 0) {
+            showToast('Cette nuit, personne n\'est mort.', 'success');
+        }
+
+        // Remove dead players
+        if (deadIds.length > 0) {
+            // detect if the current mayor is among the dead (before we remove him)
+            const mayorWasDead = game.maireId && deadIds.indexOf(game.maireId) !== -1;
+            // detect if Chasseur is among the dead
+            const chasseurDead = deadIds.map(id => players.find(x => x.id === id)).find(p => p && p.role === 'Chasseur');
+
+            deadIds.forEach(did => {
+                const pidx = players.findIndex(x => x.id === did);
+                if (pidx !== -1) {
+                    const dead = players[pidx];
+                    // trigger Enfant transformation if needed
+                    try { transformEnfantIfModelDied(dead.id); } catch (e) {}
+                    players.splice(pidx, 1);
+                    showToast(`${dead.name} est mort(e) durant la nuit.`, 'info');
+                    traceLog('applyNightDeaths.removed', {playerId: dead.id, name: dead.name, role: dead.role, cause});
+
+                    // If player was in a couple, their partner dies too (heartbroken)
+                    if (dead.coupleWith) {
+                        const partner = players.find(p => p.id === dead.coupleWith);
+                        if (partner) {
+                            const partnerIdx = players.findIndex(p => p.id === dead.coupleWith);
+                            if (partnerIdx !== -1) {
+                                players.splice(partnerIdx, 1);
+                                showToast(`${partner.name} meurt de chagrin (couple).`, 'info');
+                                traceLog('applyNightDeaths.partnerDied', {partnerId: partner.id, partnerName: partner.name});
+
+                                // If partner was Chasseur, trigger his ability
+                                if (partner.role === 'Chasseur') {
+                                    game.awaitingChasseurKill = true;
+                                    game.chasseurName = partner.name;
+                                    showToast(`Le Chasseur ${partner.name} est mort — il peut tuer quelqu'un (cliquez sur une carte).`, 'warning', 8000);
+                                }
+
+                                // If partner was mayor, trigger succession
+                                if (partner.isMaire || game.maireId === partner.id) {
+                                    try { players.forEach(p => delete p.isMaire); } catch (e) {}
+                                    game.maireId = null;
+                                    game.awaitingMaireTransfer = true;
+                                    game.maireTransferFromId = null;
+                                    showToast('Le Maire est mort — sélectionnez un successeur (cliquez sur la carte du joueur).', 'warning', 8000);
+                                }
+                            }
+                        }
+                    }
+
+                    // If Chasseur died, allow him to kill someone
+                    if (chasseurDead) {
+                        game.awaitingChasseurKill = true;
+                        game.chasseurName = chasseurDead.name;
+                        showToast(`Le Chasseur ${chasseurDead.name} est mort — il peut tuer quelqu'un (cliquez sur une carte).`, 'warning', 8000);
+                        try { traceLog('applyNightDeaths.chasseurDead', {chasseurName: chasseurDead.name}); } catch (e) {}
+                    }
+
+                    // If the mayor died, request the MJ to select a successor
+                    if (mayorWasDead) {
+                         // clear any residual isMaire flags
+                         try { players.forEach(p => delete p.isMaire); } catch (e) {}
+                         game.maireId = null;
+                        game.awaitingMaireTransfer = true;
+                        game.maireTransferFromId = null;
+                        showToast('Le Maire est mort — sélectionnez un successeur (cliquez sur la carte du joueur).', 'warning', 8000);
+                        try { traceLog('applyNightDeaths.maireDead', {deadIds, mayorWasDead}); } catch (e) {}
+                    }
+                    renderPlayerList();
+                    renderPlayerCircle();
+                }
+            });
+            // cleanup couple references
+            players.forEach(p => { if (deadIds.includes(p.coupleWith)) delete p.coupleWith; });
+
+            // If Chasseur died, allow him to kill someone
+            if (chasseurDead) {
+                game.awaitingChasseurKill = true;
+                game.chasseurName = chasseurDead.name;
+                showToast(`Le Chasseur ${chasseurDead.name} est mort — il peut tuer quelqu'un (cliquez sur une carte).`, 'warning', 8000);
+                try { traceLog('applyNightDeaths.chasseurDead', {chasseurName: chasseurDead.name}); } catch (e) {}
+            }
+
+            // If the mayor died, request the MJ to select a successor
+            if (mayorWasDead) {
+                 // clear any residual isMaire flags
+                 try { players.forEach(p => delete p.isMaire); } catch (e) {}
+                 game.maireId = null;
+                game.awaitingMaireTransfer = true;
+                game.maireTransferFromId = null;
+                showToast('Le Maire est mort — sélectionnez un successeur (cliquez sur la carte du joueur).', 'warning', 8000);
+                try { traceLog('applyNightDeaths.maireDead', {deadPlayerId: playerId}); } catch (e) {}
+            }
+            renderPlayerList();
+            renderPlayerCircle();
+        }
+    } catch (e) {
+        console.warn('applyNightDeaths error', e);
+    }
+}
+
+// Utility: check victory conditions after deaths
+function checkVictoryConditions() {
+    try {
+        traceLog('checkVictoryConditions.invoked', {playersCount: players.length});
+
+        if (players.length === 0) {
+            showVictoryMessage('Égalité', 'Tous les joueurs sont morts. Personne ne gagne.');
+            return true;
+        }
+
+        // Count players by camp
+        const werewolfRoles = [
+            'Loup-Garou',
+            'Loup-Garou Blanc',
+            'Loup-Garou Déloyal',
+            'Loup-Garou Grimeur',
+            'Loup-Garou Hurleur',
+            'Loup-Garou Amnésique',
+            'Infect Père Des Loups'
+        ];
+
+        const werewolves = players.filter(p => {
+            if (p.previousRole === 'Enfant Sauvage' && p.role === 'Loup-Garou') return true;
+            return werewolfRoles.includes(p.role);
+        });
+
+        const villagers = players.filter(p => {
+            const roleObj = availableRoles.find(r => r.id === p.role);
+            if (!roleObj) return false;
+            // Exclude werewolves and solitaires
+            if (werewolfRoles.includes(p.role)) return false;
+            if (roleObj.camp === 'Solitaire') return false;
+            // Include transformed Enfant Sauvage as werewolf (already excluded above)
+            if (p.previousRole === 'Enfant Sauvage' && p.role === 'Loup-Garou') return false;
+            return roleObj.camp === 'Village';
+        });
+
+        const solitaires = players.filter(p => {
+            const roleObj = availableRoles.find(r => r.id === p.role);
+            return roleObj && roleObj.camp === 'Solitaire';
+        });
+
+        // Check for couple (with or without Cupidon)
+        const coupledPlayers = players.filter(p => p.coupleWith);
+        const couple = [];
+        if (coupledPlayers.length >= 2) {
+            // Get the couple pair
+            const p1 = coupledPlayers[0];
+            const p2 = players.find(p => p.id === p1.coupleWith);
+            if (p1 && p2) {
+                couple.push(p1, p2);
+            }
+        }
+
+        traceLog('checkVictoryConditions.counts', {
+            werewolves: werewolves.length,
+            villagers: villagers.length,
+            solitaires: solitaires.length,
+            couple: couple.length
+        });
+
+        // Victory conditions:
+
+        // Special: Loup-Garou Blanc victory (wins alone, all others dead)
+        const loupBlanc = players.find(p => p.role === 'Loup-Garou Blanc');
+        if (loupBlanc && players.length === 1) {
+            showVictoryMessage('Victoire du Loup-Garou Blanc', `${loupBlanc.name} a gagné seul !`);
+            return true;
+        }
+
+        // 1. Couple victory (if only the couple remains alive)
+        if (couple.length === 2 && players.length === 2) {
+            const names = couple.map(p => p.name).join(' et ');
+            showVictoryMessage('Victoire du Couple', `Le couple ${names} a gagné !`);
+            return true;
+        }
+
+        // 2. Village victory (all werewolves dead and no solitaire alive)
+        // Note: Loup Blanc is counted as werewolf, so if he's dead, village can win
+        if (werewolves.length === 0 && solitaires.length === 0) {
+            showVictoryMessage('Victoire du Village', 'Le village a éliminé tous les loups-garous !');
+            return true;
+        }
+
+        // 3. Werewolves victory (all villagers dead)
+        // But if Loup Blanc is the only werewolf left, he continues (needs to be alone)
+        if (villagers.length === 0 && werewolves.length > 0) {
+            // Special case: if only Loup Blanc remains among werewolves, he doesn't win yet (needs to be totally alone)
+            if (werewolves.length === 1 && loupBlanc && players.length > 1) {
+                // Continue game - Loup Blanc needs to eliminate others
+                return false;
+            }
+            showVictoryMessage('Victoire des Loups-Garous', 'Les loups-garous ont dévoré tout le village !');
+            return true;
+        }
+
+        // 4. Solitaire victory (depends on specific solitaire role - to be implemented per role)
+        // For now, we check if only solitaire(s) remain
+        if (villagers.length === 0 && werewolves.length === 0 && solitaires.length > 0) {
+            const names = solitaires.map(p => `${p.name} (${p.role})`).join(', ');
+            showVictoryMessage('Victoire Solitaire', `${names} a/ont gagné !`);
+            return true;
+        }
+
+        return false; // No victory yet
+    } catch (e) {
+        console.warn('checkVictoryConditions error', e);
+        return false;
+    }
+}
+
+try {
+    if (typeof window !== 'undefined') window.checkVictoryConditions = checkVictoryConditions;
+} catch (e) {}
+
+// Utility: show victory message and end the game
+function showVictoryMessage(title, message) {
+    try {
+        traceLog('showVictoryMessage', {title, message});
+
+        // Create a full-screen victory overlay
+        const existing = document.getElementById('victoryOverlay');
+        if (existing) existing.remove();
+
+        const overlay = document.createElement('div');
+        overlay.id = 'victoryOverlay';
+        overlay.style.position = 'fixed';
+        overlay.style.left = '0';
+        overlay.style.top = '0';
+        overlay.style.right = '0';
+        overlay.style.bottom = '0';
+        overlay.style.zIndex = '10000';
+        overlay.style.display = 'flex';
+        overlay.style.alignItems = 'center';
+        overlay.style.justifyContent = 'center';
+        overlay.style.background = 'rgba(0,0,0,0.95)';
+        overlay.style.padding = '20px';
+
+        const card = document.createElement('div');
+        card.style.background = 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)';
+        card.style.borderRadius = '16px';
+        card.style.padding = '40px 30px';
+        card.style.maxWidth = '500px';
+        card.style.width = '100%';
+        card.style.textAlign = 'center';
+        card.style.boxShadow = '0 20px 60px rgba(0,0,0,0.8)';
+        card.innerHTML = `
+            <div style="font-size:48px;margin-bottom:16px">🎉</div>
+            <div style="font-size:28px;font-weight:700;color:#fff;margin-bottom:12px">${escapeHtml(title)}</div>
+            <div style="font-size:18px;color:#e6e6ff;margin-bottom:24px">${escapeHtml(message)}</div>
+            <button class="victory-restart" style="padding:14px 24px;border-radius:10px;border:none;background:#fff;color:#667eea;font-weight:700;font-size:16px;cursor:pointer;margin-right:12px">Nouvelle partie</button>
+            <button class="victory-close" style="padding:14px 24px;border-radius:10px;border:none;background:rgba(255,255,255,0.2);color:#fff;font-weight:700;font-size:16px;cursor:pointer">Fermer</button>
+        `;
+        overlay.appendChild(card);
+        document.body.appendChild(overlay);
+
+        const restartBtn = overlay.querySelector('.victory-restart');
+        const closeBtn = overlay.querySelector('.victory-close');
+
+        if (restartBtn) {
+            restartBtn.addEventListener('click', () => {
+                overlay.remove();
+                resetGame();
+            });
+        }
+
+        if (closeBtn) {
+            closeBtn.addEventListener('click', () => {
+                overlay.remove();
+            });
+        }
+
+        // Mark game as ended
+        game.running = false;
+        game.victoryAchieved = true;
+
+    } catch (e) {
+        console.warn('showVictoryMessage error', e);
+        alert(`${title}\n\n${message}`);
+    }
+}
+
+try {
+    if (typeof window !== 'undefined') window.showVictoryMessage = showVictoryMessage;
+} catch (e) {}
+
+// Utility: handle player death (day or night) and trigger Chasseur ability if needed
+function handlePlayerDeath(playerId, cause = 'unknown') {
+    try {
+        const pidx = players.findIndex(x => x.id === playerId);
+        if (pidx === -1) return;
+
+        const deadPlayer = players[pidx];
+        const isChasseur = deadPlayer.role === 'Chasseur';
+        const isMaire = deadPlayer.isMaire || (game.maireId === playerId);
+        const partnerId = deadPlayer.coupleWith; // Save partner ID before removing player
+
+        // Remove the player
+        players.splice(pidx, 1);
+        showToast(`${deadPlayer.name} est mort(e) (${cause}).`, 'info');
+        traceLog('handlePlayerDeath.removed', {playerId: deadPlayer.id, name: deadPlayer.name, role: deadPlayer.role, cause});
+
+        // trigger Enfant transformation if needed
+        try { transformEnfantIfModelDied(playerId); } catch (e) {}
+
+        // If player was in a couple, their partner dies too (heartbroken)
+        if (partnerId) {
+            const partner = players.find(p => p.id === partnerId);
+            if (partner) {
+                const partnerIdx = players.findIndex(p => p.id === partnerId);
+                if (partnerIdx !== -1) {
+                    players.splice(partnerIdx, 1);
+                    showToast(`${partner.name} meurt de chagrin (couple).`, 'info');
+                    traceLog('handlePlayerDeath.partnerDied', {partnerId: partner.id, partnerName: partner.name});
+
+                    // If partner was Chasseur, trigger his ability
+                    if (partner.role === 'Chasseur') {
+                        game.awaitingChasseurKill = true;
+                        game.chasseurName = partner.name;
+                        showToast(`Le Chasseur ${partner.name} est mort — il peut tuer quelqu'un (cliquez sur une carte).`, 'warning', 8000);
+                    }
+
+                    // If partner was mayor, trigger succession
+                    if (partner.isMaire || game.maireId === partnerId) {
+                        try { players.forEach(p => delete p.isMaire); } catch (e) {}
+                        game.maireId = null;
+                        game.awaitingMaireTransfer = true;
+                        game.maireTransferFromId = null;
+                        showToast('Le Maire est mort — sélectionnez un successeur (cliquez sur la carte du joueur).', 'warning', 8000);
+                    }
+                }
+            }
+        }
+
+        // cleanup couple references for any remaining players
+        players.forEach(p => { if (p.coupleWith === playerId || p.coupleWith === partnerId) delete p.coupleWith; });
+
+        // If Chasseur died, allow him to kill someone
+        if (isChasseur) {
+            game.awaitingChasseurKill = true;
+            game.chasseurName = deadPlayer.name;
+            showToast(`Le Chasseur ${deadPlayer.name} est mort — il peut tuer quelqu'un (cliquez sur une carte).`, 'warning', 8000);
+            try { traceLog('handlePlayerDeath.chasseurDead', {chasseurName: deadPlayer.name}); } catch (e) {}
+        }
+
+        // If the mayor died, request the MJ to select a successor
+        if (isMaire) {
+            // clear any residual isMaire flags
+            try { players.forEach(p => delete p.isMaire); } catch (e) {}
+            game.maireId = null;
+            game.awaitingMaireTransfer = true;
+            game.maireTransferFromId = null;
+            showToast('Le Maire est mort — sélectionnez un successeur (cliquez sur la carte du joueur).', 'warning', 8000);
+            try { traceLog('handlePlayerDeath.maireDead', {deadPlayerId: playerId}); } catch (e) {}
+        }
+
+        renderPlayerList();
+        renderPlayerCircle();
+    } catch (e) {
+        console.warn('handlePlayerDeath error', e);
+    }
+}
+
+try {
+    if (typeof window !== 'undefined') window.handlePlayerDeath = handlePlayerDeath;
+} catch (e) {}
+
+// --- Game initialization and main loop (XState) ---
+try {
+    if (typeof window !== 'undefined') window.advanceAction = advanceAction;
+} catch (e) {
+}
+
+// wire basic controls when DOM ready
+document.addEventListener('DOMContentLoaded', () => {
+    // restore saved state first
+    if (typeof loadState === 'function') loadState();
+    bindPlayerForm();
+    renderPlayerList();
+    renderPlayerCircle();
+    // ensure roles UI reflects restored state
+    if (typeof renderRoles === 'function') renderRoles();
+    if (typeof updateRolesTotal === 'function') updateRolesTotal();
+    // wire game control buttons if present
+    const s = document.getElementById('startGameBtn');
+    if (s) s.addEventListener('click', startGame);
+    const r = document.getElementById('resetGameBtn');
+    if (r) r.addEventListener('click', () => {
+        if (confirm('Réinitialiser la partie ?')) resetGame();
+    });
+    const nextBtn = document.getElementById('nextActionBtn');
+    if (nextBtn) nextBtn.addEventListener('click', advanceAction);
+    // ensure distribute button wired
+    const distBtn = document.getElementById('distributeRolesBtn');
+    if (distBtn) distBtn.addEventListener('click', distributeRoles);
+});
+
+// ensure binding on SPA navigation
+document.addEventListener('pageChanged', (e) => {
+    if (e.detail === 'playersPage') {
+        bindPlayerForm();
+        renderPlayerList();
+        renderPlayerCircle();
+    }
+    if (e.detail === 'rolesPage') {
+        // when navigating to Roles page, ensure UI reflects current players restored from storage
+        if (typeof renderRoles === 'function') renderRoles();
+        if (typeof updateRolesTotal === 'function') updateRolesTotal();
+    }
+});
+
+// no sample players: start with an empty list (state will be restored from localStorage if present)
+// players will be populated via the UI or by importing a JSON / loadState()
+
+// Helper: détermination du rôle révélé publiquement à la mort d'un joueur
+// - ne doit jamais indiquer qu'un Enfant Sauvage s'est transformé (aucune mention de "précédent rôle").
+// - renvoie un objet { roleId, camp, note } où `note` peut être utilisé pour afficher un message narratif (ou null).
+function getPublicDeathInfo(player) {
+    if (!player) return {roleId: null, camp: null, note: null};
+    // If player was Enfant Sauvage who got transformed, publicly show only "Loup-Garou" without mentioning previous role
+    if (player.previousRole === 'Enfant Sauvage' && player.role === 'Loup-Garou') {
+        return {roleId: 'Loup-Garou', camp: 'Loup', note: null};
+    }
+    // If the player's current role is Enfant Sauvage and they die (never transformed), reveal Enfant Sauvage normally
+    if (player.role === 'Enfant Sauvage') {
+        const roleObj = availableRoles.find(r => r.id === 'Enfant Sauvage');
+        return {roleId: 'Enfant Sauvage', camp: roleObj ? roleObj.camp : null, note: null};
+    }
+    // Default: reveal current role
+    const roleObj = availableRoles.find(r => r.id === player.role);
+    return {roleId: roleObj ? roleObj.id : player.role, camp: roleObj ? roleObj.camp : null, note: null};
+}
+
+try {
+    if (typeof window !== 'undefined') window.getPublicDeathInfo = getPublicDeathInfo;
+} catch (e) {
+}
+
+// Utility: when a player dies (or is removed while a game is running), check Enfant Sauvage transformation
+function transformEnfantIfModelDied(deadPlayerId) {
+    try {
+        if (!deadPlayerId) return;
+        const enfant = players.find(p => p.role === 'Enfant Sauvage');
+        if (!enfant) return;
+        // if enfant already transformed, nothing to do
+        if (enfant.transformed) return;
+        if (enfant.modelId && enfant.modelId === deadPlayerId) {
+            // transform the Enfant into a Loup-Garou
+            enfant.transformed = true;
+            enfant.previousRole = 'Enfant Sauvage';
+            enfant.role = 'Loup-Garou';
+            // ensure we don't reveal his previous role on death
+            enfant.hidePreviousOnDeath = true;
+            showToast(`${enfant.name} s'est transformé en Loup-Garou (modèle décédé)`, 'success');
+            renderPlayerList();
+            renderPlayerCircle();
+        }
+    } catch (e) {
+        console.warn('transformEnfantIfModelDied error', e);
+    }
+}
+
+// Simple toast helper (non bloquant)
+function showToast(message, type = 'info', duration = 3500) {
+    let container = document.querySelector('.toast-container');
+    if (!container) {
+        container = document.createElement('div');
+        container.className = 'toast-container';
+        document.body.appendChild(container);
+    }
+    const t = document.createElement('div');
+    t.className = 'toast ' + (type || 'info');
+    t.textContent = message;
+    container.appendChild(t);
+    // force reflow to allow transition
+    requestAnimationFrame(() => t.classList.add('show'));
+    setTimeout(() => {
+        t.classList.remove('show');
+        setTimeout(() => t.remove(), 220);
+    }, duration);
+}
+
+// --- Nouveau: UI pour l'Action du Citoyen ---
+function removeCitoyenActionButton() {
+    try {
+        const btn = document.getElementById('citoyenActionBtn');
+        if (btn) btn.remove();
+        const chooser = document.getElementById('citoyenChooser');
+        if (chooser) chooser.remove();
+    } catch (e) {}
+}
+
+function activateCitoyen(player) {
+    try {
+        if (!player) return;
+        player.citoyenUsed = true;
+        player.revealed = true;
+        game.awaitingVillageVote = false;
+        showToast(`Le Citoyen ${player.name} révèle son rôle et annule le vote du village.`, 'success', 6000);
+        try { traceLog('VillageVote.citoyenActivated', {citoyenId: player.id, citoyenName: player.name, day: game.day}); } catch (e) {}
+        renderPlayerList(); renderPlayerCircle();
+        removeCitoyenActionButton();
+        const curAfter = document.getElementById('currentAction');
+        if (curAfter) curAfter.textContent = 'Le village est réveillé';
+    } catch (e) {
+        console.warn('activateCitoyen error', e);
+    }
+}
+
+function showCitoyenChooser(citizens) {
+    try {
+        removeCitoyenActionButton();
+        const overlay = document.createElement('div');
+        overlay.id = 'citoyenChooser';
+        overlay.style.position = 'fixed';
+        overlay.style.left = '0';
+        overlay.style.top = '0';
+        overlay.style.right = '0';
+        overlay.style.bottom = '0';
+        overlay.style.display = 'flex';
+        overlay.style.alignItems = 'center';
+        overlay.style.justifyContent = 'center';
+        overlay.style.background = 'rgba(0,0,0,0.5)';
+        overlay.style.zIndex = 10000;
+
+        const box = document.createElement('div');
+        box.style.background = '#fff';
+        box.style.borderRadius = '10px';
+        box.style.padding = '12px';
+        box.style.minWidth = '260px';
+        box.style.textAlign = 'center';
+        box.innerHTML = '<div style="font-weight:700;margin-bottom:8px">Choisir le Citoyen</div>';
+
+        citizens.forEach(c => {
+            const b = document.createElement('button');
+            b.textContent = c.name + (c.citoyenUsed ? ' (utilisé)' : '');
+            b.style.display = 'block';
+            b.style.width = '100%';
+            b.style.margin = '6px 0';
+            b.disabled = !!c.citoyenUsed;
+            b.addEventListener('click', (ev) => {
+                ev.stopPropagation(); ev.preventDefault();
+                overlay.remove();
+                activateCitoyen(c);
+            });
+            box.appendChild(b);
+        });
+
+        const cancel = document.createElement('button');
+        cancel.textContent = 'Annuler';
+        cancel.style.marginTop = '8px';
+        cancel.addEventListener('click', () => { overlay.remove(); renderCitoyenActionButton(); });
+        box.appendChild(cancel);
+
+        overlay.appendChild(box);
+        document.body.appendChild(overlay);
+    } catch (e) {
+        console.warn('showCitoyenChooser error', e);
+    }
+}
+
+function renderCitoyenActionButton() {
+    try {
+        removeCitoyenActionButton();
+        if (!game.awaitingVillageVote) return;
+        const citizens = players.filter(p => p.role === 'Citoyen' && !p.citoyenUsed);
+        if (!citizens || citizens.length === 0) return;
+        const cur = document.getElementById('currentAction');
+        if (!cur) return;
+        const btn = document.createElement('button');
+        btn.id = 'citoyenActionBtn';
+        btn.textContent = 'Action du Citoyen';
+        btn.style.marginLeft = '10px';
+        btn.style.padding = '6px 10px';
+        btn.style.borderRadius = '6px';
+        btn.style.cursor = 'pointer';
+        btn.addEventListener('click', (ev) => {
+            ev.stopPropagation(); ev.preventDefault();
+            if (citizens.length === 1) activateCitoyen(citizens[0]);
+            else showCitoyenChooser(citizens);
+        });
+        cur.appendChild(btn);
+    } catch (e) {
+        console.warn('renderCitoyenActionButton error', e);
+    }
+}
+
+
