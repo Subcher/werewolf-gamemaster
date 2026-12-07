@@ -34,8 +34,8 @@ const ROLES = [
     R('Loup-Garou Déloyal', 'Loup', "Chaque nuit : bâillonne une personne pour la journée (une seule fois par personne)."),
     R('Loup-Garou Grimeur', 'Loup', "Loup-Garou vu comme Village par les rôles à information."),
     R('Chien-Loup', 'Loup', "Nuit 1 : choisit Chien (Village) ou Loup. Vu à l'inverse par les rôles à information."),
-    R('Loup-Garou Amnésique', 'Loup', "Se réveille avec les Loups-Garous."),
-    R('Vilain Petit Loup', 'Loup', "Se réveille avec les Loups-Garous."),
+    R('Loup-Garou Amnésique', 'Loup', "Se croit Villageois et ne se réveille pas avec les Loups. Retrouve la mémoire (et les rejoint) si les Loups l'attaquent — il survit — ou s'il est le dernier Loup en vie. Vu comme Loup."),
+    R('Vilain Petit Loup', 'Loup', "Se réveille avec les Loups-Garous. S'il meurt, les Loups sont enragés : ils dévorent 2 victimes la nuit suivante."),
     R('Ange', 'Solitaire', "Gagne s'il meurt au vote du jour 1, sinon devient Simple Villageois."),
     R('Assassin', 'Solitaire', "Chaque nuit : désigne une personne à tuer. Doit gagner seul."),
     R('Pyromane', 'Solitaire', "Chaque nuit : huile 2 personnes, ou craque son allumette (une fois) pour tuer tous les huilés. Doit gagner seul.")
@@ -57,10 +57,12 @@ const names = list => list.map(N).join(', ');
 const plain = list => list.map(p => p.name).join(', ');
 const ids = list => list.map(p => p.id);
 const CHAGRIN = "chagrin d'amour";
+const AMN = 'Loup-Garou Amnésique';
 
 // Équipe qui se réveille avec les loups
 function isWolf(p) {
     if (p.role === 'Chien-Loup') return p.chien === 'loup';
+    if (p.role === AMN) return !!p.remembered;
     return roleDef(p.role).camp === 'Loup' || !!p.infected || (p.role === 'Enfant Sauvage' && !!p.transformed);
 }
 
@@ -108,6 +110,7 @@ function kill(p, cause, dead) {
         }
     }
     if (p.lover) kill(byId(p.lover), CHAGRIN, dead);
+    if (p.role === 'Vilain Petit Loup') game.rage = true;
     if (p.role === 'Chasseur') game.queue.unshift(urgentStep('stChasseur', p.id));
     if (p.mayor) {
         p.mayor = false;
@@ -131,10 +134,15 @@ function stSleep() {
 
 function startNight() {
     Object.assign(game, {
-        phase: 'night', night: game.night + 1, protectedId: null, victimId: null, infectNow: false, lifeNow: false,
-        deathTarget: null, lgbTarget: null, assassinTarget: null, matchNow: false, howlNow: false, gagId: null
+        phase: 'night', night: game.night + 1, protectedId: null, victimId: null, victim2Id: null, infectNow: false, savedId: null,
+        rageNow: !!game.rage, rage: false, deathTarget: null, lgbTarget: null, assassinTarget: null, matchNow: false, howlNow: false, gagId: null
     });
     log("🌙 Le village s'endort");
+    const am = aliveRole(AMN);
+    if (am && !am.remembered && !alive().some(isWolf)) {
+        am.remembered = true;
+        log(`🧠 ${am.name} (Loup-Garou Amnésique) est le dernier Loup : il retrouve la mémoire`);
+    }
     game.queue.push(
         ...(game.night === 1 ? [stVillageois, stCupidon, stRival, stEnfant, stChien] : []),
         ...(game.night === 2 ? [stVoleur] : []),
@@ -210,7 +218,7 @@ function stVoleur() {
         ok: ([x]) => {
             if (!x) return log('Voleur : ne vole personne');
             const stolen = x.role;
-            for (const k of ['modelId', 'transformed', 'chien']) {
+            for (const k of ['modelId', 'transformed', 'chien', 'remembered', 'told']) {
                 if (k in x) {
                     v[k] = x[k];
                     delete x[k];
@@ -290,13 +298,16 @@ function stRenard() {
 function stLoups() {
     const w = alive().filter(isWolf);
     if (!w.length) return null;
-    const pf = aliveRole('Petite Fille');
+    const pf = aliveRole('Petite Fille'), n = game.rageNow ? 2 : 1, woke = w.filter(p => p.role === AMN && !p.told);
     return {
-        title: 'Loups-Garous', who: ids(w), pick: 1, min: 0, none: "Pas d'attaque", okLabel: 'Attaquer',
-        text: `Les Loups-Garous (${names(w)}) désignent une victime.` + (pf ? `<br>👧 Petite Fille (${N(pf)}) : peut discrètement ouvrir les yeux.` : ''),
-        ok: ([x]) => {
-            game.victimId = x ? x.id : null;
-            log(x ? `🐺 Les Loups attaquent ${x.name}` : "🐺 Les Loups n'attaquent personne");
+        title: 'Loups-Garous', who: ids(w), pick: n, min: 0, none: "Pas d'attaque", okLabel: 'Attaquer',
+        text: `Les Loups-Garous (${names(w)}) désignent ${n > 1 ? '<b>2 victimes</b> (le Vilain Petit Loup est mort : ils sont enragés)' : 'une victime'}.` +
+            (woke.length ? `<br>🧠 ${names(woke)} (Amnésique) a retrouvé la mémoire : le MJ le réveille avec les Loups.` : '') +
+            (pf ? `<br>👧 Petite Fille (${N(pf)}) : peut discrètement ouvrir les yeux.` : ''),
+        ok: sel => {
+            woke.forEach(p => { p.told = true; });
+            [game.victimId, game.victim2Id] = [sel[0] ? sel[0].id : null, sel[1] ? sel[1].id : null];
+            log(sel.length ? `🐺 Les Loups attaquent ${plain(sel)}` : "🐺 Les Loups n'attaquent personne");
         }
     };
 }
@@ -322,19 +333,20 @@ function stInfect() {
 function stSorciere() {
     const s = aliveRole('Sorcière');
     if (!s || (game.lifeUsed && game.deathUsed)) return null;
-    const v = game.infectNow ? null : byId(game.victimId);
+    const vs = [game.infectNow ? null : game.victimId, game.victim2Id].map(byId).filter(Boolean);
     const st = {
-        title: 'Sorcière', who: [s.id], mark: v ? [v.id] : [], buttons: [],
-        text: (v ? `Victime des loups : ${N(v)}.` : 'Aucune victime des loups cette nuit.') +
+        title: 'Sorcière', who: [s.id], mark: ids(vs), buttons: [],
+        text: (vs.length ? `Victime${vs.length > 1 ? 's' : ''} des loups : ${names(vs)}.` : 'Aucune victime des loups cette nuit.') +
             `<br>Vie : ${game.lifeUsed ? 'utilisée' : 'disponible'} · Mort : ${game.deathUsed ? 'utilisée' : 'disponible'}`
     };
-    if (v && !game.lifeUsed) {
-        st.buttons.push({
+    if (!game.lifeUsed) {
+        vs.forEach(v => st.buttons.push({
             label: `🧪 Sauver ${v.name}`, run: () => {
-                game.lifeUsed = game.lifeNow = true;
+                game.lifeUsed = true;
+                game.savedId = v.id;
                 log(`🧪 La Sorcière sauve ${v.name}`);
             }
-        });
+        }));
     }
     if (game.deathUsed) {
         st.buttons.push({label: 'Ne rien faire', run: () => {}});
@@ -467,10 +479,15 @@ function stDawn() {
     game.day++;
     const dead = [], notes = [];
     const safe = p => p.id === game.protectedId;
-    const v = byId(game.victimId);
-    if (v && !v.dead) {
-        if (game.infectNow) v.infected = true;
-        else if (!game.lifeNow && !safe(v)) {
+    for (const id of [game.victimId, game.victim2Id]) {
+        const v = byId(id);
+        if (!v || v.dead) continue;
+        if (v.role === AMN && !v.remembered) {
+            v.remembered = true;
+            notes.push(`🤫 MJ seulement : ${N(v)} (Loup-Garou Amnésique) survit et retrouve la mémoire ; il se réveillera avec les Loups.`);
+            log(`🧠 ${v.name} (Loup-Garou Amnésique) est attaqué(e) par les Loups : il retrouve la mémoire`);
+        } else if (game.infectNow && id === game.victimId) v.infected = true;
+        else if (id !== game.savedId && !safe(v)) {
             if (v.role === 'Ancien' && !v.ancienUsed) {
                 v.ancienUsed = v.revealed = true;
                 notes.push(`👴 ${N(v)} est l'Ancien : attaqué(e) par les Loups, il/elle survit et révèle son rôle.`);
@@ -606,7 +623,7 @@ function winner() {
     if (A.length === 1 && ['Assassin', 'Pyromane', 'Loup-Garou Blanc'].includes(A[0].role)) {
         return [`Victoire : ${A[0].role}`, `${A[0].name} gagne seul(e) !`];
     }
-    const wolves = A.filter(isWolf);
+    const wolves = A.filter(p => isWolf(p) || p.role === AMN); // l'Amnésique reste dans le camp des Loups
     if (!wolves.length && !A.some(p => p.role === 'Assassin' || p.role === 'Pyromane')) {
         return ['Victoire du Village', 'Tous les Loups-Garous sont morts !'];
     }
@@ -664,28 +681,47 @@ const STEPS = {
 const keyOf = f => f.key || f.name;
 const fromKey = k => (Array.isArray(k) ? urgentStep(k[0], k[1]) : STEPS[k]);
 
+function snapshot() {
+    let g = null;
+    if (game) {
+        // Étape pas encore validée : on la reconstruira. Déjà validée : on garde juste son résultat à l'écran.
+        const pending = game.cur && game.result == null ? [game.cur] : [];
+        g = {...game, step: undefined, cur: undefined, queue: [...pending, ...game.queue].map(keyOf),
+            view: game.result != null && game.step ? {title: game.step.title, html: game.result} : null};
+    }
+    return JSON.stringify({players, roles: ROLES.map(r => [r.id, r.count]), options, game: g});
+}
+
 function save() {
     try {
-        let g = null;
-        if (game) {
-            // Étape pas encore validée : on la reconstruira. Déjà validée : on garde juste son résultat à l'écran.
-            const pending = game.cur && game.result == null ? [game.cur] : [];
-            g = {...game, step: undefined, cur: undefined, queue: [...pending, ...game.queue].map(keyOf),
-                view: game.result != null && game.step ? {title: game.step.title, html: game.result} : null};
-        }
-        localStorage.setItem(STORE, JSON.stringify({players, roles: ROLES.map(r => [r.id, r.count]), options, game: g}));
+        localStorage.setItem(STORE, snapshot());
     } catch (e) {
         // stockage indisponible (navigation privée, quota) : l'app continue sans sauvegarde
     }
 }
 
 function load() {
-    let data;
     try {
-        data = JSON.parse(localStorage.getItem(STORE));
+        restore(JSON.parse(localStorage.getItem(STORE)));
     } catch (e) {
-        return;
+        // sauvegarde absente ou illisible : on démarre à vide
     }
+}
+
+// shortcut: l'historique d'annulation vit en mémoire seulement, il est perdu au rechargement de la page.
+let undoStack = [];
+const remember = () => undoStack.push(snapshot()) > 100 && undoStack.shift();
+
+function undo() {
+    if (!undoStack.length || Date.now() < lockUntil) return;
+    players.length = 0;
+    game = null;
+    restore(JSON.parse(undoStack.pop()));
+    toast('Dernière action annulée', 'info');
+    renderAll();
+}
+
+function restore(data) {
     if (!data || !Array.isArray(data.players)) return;
     data.players.forEach(p => {
         if (p && p.id && p.name && (!p.role || roleDef(p.role))) players.push(p);
@@ -732,8 +768,12 @@ function onMain() {
     if (Date.now() < lockUntil) return;
     if (!game) return distributeRoles();
     const st = game.step;
-    if (!st || game.result != null || !st.ok) return advance();
+    if (!st || game.result != null || !st.ok) {
+        remember();
+        return advance();
+    }
     if (game.sel.length < (st.min ?? st.pick ?? 0)) return toast(`Sélectionnez ${st.min ?? st.pick} joueur(s).`, 'warn');
+    remember();
     finish(st.ok(game.sel.map(byId)));
 }
 
@@ -775,6 +815,7 @@ function distributeRoles() {
     shuffle(pool);
     players.forEach((p, i) => { p.role = pool[i]; });
     game = {phase: 'day', night: 0, day: 0, queue: [stSleep], sel: [], log: [], step: null, result: null};
+    undoStack = [];
     log(`Rôles : ${players.map(p => `${p.name} = ${p.role}`).join(', ')}`);
     advance();
 }
@@ -787,6 +828,7 @@ function clearPlayers() {
 
 function newGame() {
     game = null;
+    undoStack = [];
     clearPlayers();
     renderAll();
 }
@@ -813,21 +855,28 @@ function renderCircle() {
             `<button type="button" aria-label="${esc(p.name)}${p.role ? ', ' + esc(p.role) : ''}${p.dead ? ', mort' : ''}">${face}` +
             `<span class="badges">${badges(p)}</span><span class="name">${esc(p.name)}</span></button></li>`;
     }).join('');
-    $('calendarLine').textContent = game ? when() : '';
+    $('calendarLine').textContent = !game ? '' : (game.night ? (game.phase === 'night' ? '🌙 ' : '☀️ ') : '') + when();
 }
 
 function renderGame() {
     save(); // chaque changement d'état passe par un rendu
+    document.body.dataset.phase = game && game.night ? game.phase : 'setup';
     renderCircle();
+    $('undoBtn').hidden = !game || !undoStack.length;
     const main = $('nextActionBtn'), btns = $('stepButtons');
     if (!main) return;
     btns.innerHTML = '';
     main.disabled = false;
     if (!game) {
-        $('stepTitle').textContent = 'Distribution des rôles';
-        $('currentAction').innerHTML = `${players.length} joueur(s) · ${totalRoles()} rôle(s) choisi(s).<br>Les rôles sont tirés au hasard.`;
+        const n = players.length, t = totalRoles(), ready = n >= 2 && t === n;
+        $('stepTitle').textContent = 'Préparer la partie';
+        $('currentAction').innerHTML = '<ul class="checklist">' +
+            `<li class="${n >= 2 ? 'ok' : ''}">${n} joueur${n > 1 ? 's' : ''}${n < 2 ? ' (2 minimum)' : ''} <a href="#" data-page="playersPage">Modifier</a></li>` +
+            `<li class="${t === n && n ? 'ok' : ''}">${t} rôle${t > 1 ? 's' : ''} sur ${n} <a href="#" data-page="rolesPage">Choisir</a></li></ul>` +
+            '<p class="hint">Les rôles sont tirés au hasard. Montrez ensuite sa carte à chaque joueur.</p>';
         main.hidden = false;
-        main.textContent = 'Distribuer les rôles';
+        main.disabled = !ready;
+        main.textContent = ready ? '🎲 Distribuer les rôles' : 'Joueurs et rôles à compléter';
         $('logList').innerHTML = '';
         return;
     }
@@ -840,7 +889,9 @@ function renderGame() {
             el.className = 'btn';
             el.textContent = b.label;
             el.addEventListener('click', () => {
-                if (Date.now() >= lockUntil) finish(b.run());
+                if (Date.now() < lockUntil) return;
+                remember();
+                finish(b.run());
             });
             btns.appendChild(el);
         }
@@ -875,6 +926,10 @@ function renderRoles() {
     const total = totalRoles(), filter = $('rolesCampFilter').value;
     $('rolesTotal').textContent = `${total} / ${players.length}`;
     $('rolesTotal').classList.toggle('bad', total !== players.length);
+    $('tabPlayers').textContent = players.length || '';
+    $('tabRoles').textContent = `${total}/${players.length}`;
+    $('tabRoles').classList.toggle('bad', total !== players.length);
+    $('rolesCta').disabled = !players.length || total !== players.length;
     const labels = {Village: 'Village', Loup: 'Loups-Garous', Solitaire: 'Solitaires'};
     ul.innerHTML = Object.keys(labels).filter(c => filter === 'All' || filter === c).map(camp =>
         `<li class="roles-section">${labels[camp]}</li>` + ROLES.filter(r => r.camp === camp).map(r => {
@@ -916,6 +971,7 @@ function openSheet(p) {
     if (p.modelId) info.push(`Modèle : ${N(byId(p.modelId))}`);
     if (p.role === 'Chien-Loup' && p.chien) info.push(`Camp choisi : ${p.chien === 'loup' ? 'Loup-Garou' : 'Chien (Village)'}`);
     if (p.transformed) info.push('🐺 Transformé en Loup-Garou');
+    if (p.role === AMN) info.push(p.remembered ? '🧠 A retrouvé la mémoire' : '🧠 Se croit Villageois');
     if (p.infected) info.push('🦠 Infecté : Loup-Garou');
     if (p.mayor) info.push('★ Maire');
     if (p.oiled) info.push('🛢 Huilé');
@@ -932,7 +988,8 @@ function onSheetClick(e) {
     const btn = e.target.closest('[data-act]');
     if (e.target.id !== 'sheet' && !btn) return;
     const p = byId($('sheet').dataset.id), act = btn && btn.dataset.act;
-    if (act === 'kill' && confirm(`Tuer ${p.name} ?`)) {
+    if (act === 'kill' || act === 'revive') remember();
+    if (act === 'kill') {
         const dead = [];
         kill(p, 'décision du MJ', dead);
         game.sel = game.sel.filter(id => !dead.some(d => d.id === id));
@@ -1050,6 +1107,7 @@ function init() {
         if (li) onPlayerTap(li.dataset.id);
     });
     $('nextActionBtn').addEventListener('click', onMain);
+    $('undoBtn').addEventListener('click', undo);
     $('sheet').addEventListener('click', onSheetClick);
     $('optVillageType').addEventListener('change', e => {
         options.villageType = e.target.value;
@@ -1072,6 +1130,7 @@ function init() {
     $('resetStateBtn').addEventListener('click', () => {
         if (!confirm('Tout effacer (joueurs, rôles, partie) ?')) return;
         game = null;
+        undoStack = [];
         players.length = 0;
         ROLES.forEach(r => { r.count = 0; });
         renderAll();

@@ -22,7 +22,7 @@ function boot() { // nouvelle instance de l'app = rechargement de la page
         document: fake, window: {}, requestAnimationFrame: () => {}, setTimeout: () => {},
         confirm: () => true, URL: fake, Blob: fake, console
     });
-    return vm.runInContext(src + '\n;({players, ROLES, onMain, onPlayerTap, distributeRoles, get game(){return game}})', ctx);
+    return vm.runInContext(src + '\n;({players, ROLES, onMain, onPlayerTap, distributeRoles, undo, get game(){return game}})', ctx);
 }
 let app = boot();
 
@@ -125,5 +125,33 @@ app = boot();
 assert.ok(step().text.includes('GROGNEMENT') && P('V').role === "Montreur d'Ours", "rechargement : annonce de l'aube et vol conservés");
 next();
 assert.strictEqual(step().title, 'Vote du village');
+
+// ----- Partie 3 : Loup-Garou Amnésique, Vilain Petit Loup, Annuler -----
+setup([['L', 'Loup-Garou'], ['K', 'Vilain Petit Loup'], ['Q', 'Loup-Garou Amnésique'], ['S', 'Sorcière'],
+    ['V', 'Villageois'], ['U', 'Villageois'], ['O', 'Voyante']]);
+next("Le village s'endort");
+play('Voyante', 'Q');
+next();
+assert.ok(!step().who.includes('Q'), "l'Amnésique ne se réveille pas avec les Loups");
+play('Loups-Garous', 'Q');
+play('Sorcière');
+assert.ok(!P('Q').dead && P('Q').remembered && step().text.includes('MJ seulement'), "l'Amnésique attaqué survit et retrouve la mémoire");
+next('Le village se réveille');
+play('Élection du Maire');
+play('Vote du village', 'K');
+assert.ok(P('K').dead);
+app.undo();
+assert.ok(!P('K').dead && step().title === 'Vote du village' && app.game.sel[0] === 'K', 'Annuler : retour avant le vote, sélection gardée');
+app.onMain();
+next();
+next("Le village s'endort");
+play('Voyante', 'L');
+next();
+assert.ok(step().who.includes('Q') && step().pick === 2, 'Amnésique réveillé, Loups enragés : 2 victimes');
+play('Loups-Garous', 'V', 'U');
+app = boot();
+assert.ok(step().title === 'Sorcière' && step().mark.length === 2, 'rechargement : la Sorcière voit les 2 victimes');
+play('Sorcière');
+assert.ok(P('V').dead && P('U').dead && !app.game.over);
 
 console.log('selftest OK');

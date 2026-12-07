@@ -9,23 +9,13 @@
 </head>
 <body>
   <header>
-    <button id="burger" class="burger" aria-label="Ouvrir le menu">☰</button>
-    <div>
-      <h1>Maître du Jeu</h1>
-      <p class="subtitle">Loup‑Garou</p>
-    </div>
-  </header>
-
-  <aside id="sidebar" class="sidebar hidden">
-    <nav>
-      <ul>
-        <li><a href="#" data-page="playersPage">Joueurs</a></li>
-        <li><a href="#" data-page="rolesPage">Rôles</a></li>
-        <li><a href="#" data-page="gamePage">Partie</a></li>
-        <li><a href="#" data-page="settingsPage">Paramètres</a></li>
-      </ul>
+    <nav class="tabs" aria-label="Pages">
+      <a href="#" data-page="playersPage"><span aria-hidden="true">👥</span>Joueurs<b id="tabPlayers" class="count"></b></a>
+      <a href="#" data-page="rolesPage"><span aria-hidden="true">🎭</span>Rôles<b id="tabRoles" class="count"></b></a>
+      <a href="#" data-page="gamePage"><span aria-hidden="true">🌙</span>Partie</a>
+      <a href="#" data-page="settingsPage"><span aria-hidden="true">⚙️</span>Réglages</a>
     </nav>
-  </aside>
+  </header>
 
   <main id="mainContent">
     <section id="playersPage" class="page">
@@ -36,6 +26,7 @@
       </form>
       <p class="hint">Glissez ⇅ pour suivre l'ordre autour de la table (utile au Montreur d'Ours).</p>
       <ul id="playerList" class="player-list" aria-label="Liste des joueurs"></ul>
+      <div class="cta"><button type="button" class="btn primary big" data-page="rolesPage">Choisir les rôles →</button></div>
     </section>
 
     <section id="rolesPage" class="page hidden">
@@ -50,6 +41,7 @@
         <option value="Solitaire">Solitaires</option>
       </select>
       <ul id="rolesList" class="roles-list" aria-label="Liste des rôles"></ul>
+      <div class="cta"><button id="rolesCta" type="button" class="btn primary big" data-page="gamePage">Aller à la partie →</button></div>
     </section>
 
     <section id="gamePage" class="page hidden">
@@ -58,7 +50,10 @@
         <div id="calendarLine" class="calendar"></div>
       </div>
       <div class="game-panel">
-        <div id="stepTitle" class="step-title"></div>
+        <div class="step-head">
+          <div id="stepTitle" class="step-title"></div>
+          <button id="undoBtn" type="button" class="undo" hidden>↶ Annuler</button>
+        </div>
         <div id="currentAction" class="step-text" aria-live="polite"></div>
         <div id="stepButtons" class="step-buttons"></div>
         <button id="nextActionBtn" class="btn primary big" type="button"></button>
